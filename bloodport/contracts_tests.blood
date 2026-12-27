@@ -1,0 +1,63 @@
+namespace bloodport
+
+test "bad upload offset never changes stored data" {
+    let s = Server { port: 9099 }
+    s.sessions.insert("1", Upload { bucket: "demo", name: "file", custom: "{}", mime: "text/plain", expected: "2" })
+    assert chunk(mut s, "1", "upload", "0", b"a").status == 200
+    assert chunk(mut s, "1", "upload", "0", b"x").status == 400
+    assert chunk(mut s, "1", "upload, finalize", "1", b"b").status == 200
+    assert chunk(mut s, "1", "upload", "2", b"x").status == 400
+    assert text(s.objects.get("demo/file")?.data) == "ab"
+}
+
+test "overwrites retain creation time and increment generation per object" {
+    let s = Server { port: 9099, wall_ms: 123 }
+    let u = Upload { bucket: "demo", name: "file", custom: "{}", mime: "text/plain" }
+    let _ = finish(mut s, mut u)
+    s.wall_ms = 456
+    let updated = finish(mut s, mut u)
+    let info = updated.body.as_bytes()
+    assert field(info, "id") == "demo/file/2"
+    assert field(info, "timeCreated") == "123"
+    assert field(info, "updated") == "456"
+    let page = listing(mut s, "demo", "", false, "maxResults=0")
+    assert raw(page.body.as_bytes(), "items", "") == "[]"
+    assert listing(mut s, "demo", "", false, "maxResults=bad").status == 400
+}
+
+test "deleting an account invalidates its ID token" {
+    let s = Server { port: 9099 }
+    let url = "/identitytoolkit.googleapis.com/v1/accounts"
+    let created = auth(mut s, .Post, "$url:signUp", "{}")
+    let token = field(created.body.as_bytes(), "idToken")
+    let body = "{\"idToken\":\"$token\"}"
+    assert auth(mut s, .Post, "$url:lookup", body).status == 200
+    assert auth(mut s, .Post, "$url:delete", body).status == 200
+    assert auth(mut s, .Post, "$url:lookup", body).status == 400
+    assert s.tokens.len() == 0
+}
+
+test "tasks only target literal loopback and cannot inject HTTP headers" {
+    assert prepare("t", "q", "{\"url\":\"http://example.test:80/\"}").is_none()
+    assert prepare("t", "q", "{\"url\":\"http://127.0.0.1:80@other/\"}").is_none()
+    assert prepare("t", "q", "{\"url\":\"http://127.0.0.1:8080/a\\r\\nX:1\"}").is_none()
+    assert prepare("t", "q", "{\"url\":\"http://127.0.0.1:8080/a\"}").is_some()
+}
+
+test "publishing delivers independent copies to each subscription" {
+    let s = Server { port: 9099 }
+    let topic = "/v1/projects/demo/topics/news"
+    assert pubsub(mut s, .Put, topic, "{}").status == 200
+    for id in ["a", "b"] {
+        let sub = "/v1/projects/demo/subscriptions/$id"
+        assert pubsub(mut s, .Put, sub, "{\"topic\":\"projects/demo/topics/news\"}").status == 200
+    }
+    assert pubsub(mut s, .Post, "$topic:publish", "{\"messages\":[{\"data\":\"YQ==\"}]}").status == 200
+    for id in ["a", "b"] {
+        let url = "/v1/projects/demo/subscriptions/$id:pull"
+        let response = pubsub(mut s, .Post, url, "{}")
+        assert text(response.body.as_bytes()).contains("YQ==")
+        let empty = pubsub(mut s, .Post, url, "{}")
+        assert !text(empty.body.as_bytes()).contains("YQ==")
+    }
+}

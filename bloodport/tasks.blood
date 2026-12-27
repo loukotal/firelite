@@ -1,0 +1,88 @@
+namespace bloodport
+
+struct Dispatch {
+    name: str, port: u16, wire: std.bytes.Bytes,
+    client: u64 = 0, start: u64 = 0, end: u64 = 0,
+}
+
+// Only explicit IPv4 loopback targets, no DNS, redirects or user-controlled framing.
+fn prepare(name: str, queue: str, request: str, fallback: str = "") -> Option<Dispatch> {
+    let url = first(field(request, "url"), fallback)
+    let prefix = "http://127.0.0.1:"
+    if !url.starts_with(prefix) { return .None }
+    let .Ok(slash) = try url.find_from("/", prefix.len()) else { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(url[prefix.len()..slash])
+    let .Some(port) = parsed else { return .None }
+    if port == 0 || port > 65535 { return .None }
+    let method = first(field(request, "httpMethod"), "POST")
+    if method != "POST" && method != "PUT" && method != "GET" && method != "DELETE" { return .None }
+    let headers = raw(request, "headers", "{}")
+    let mime = first(field(headers, "content-type"), first(field(headers, "Content-Type"), "application/octet-stream"))
+    let target = url[slash..].clone()
+    for c in target.chars() { if c <= 32 || c >= 127 { return .None } }
+    for c in mime.chars() { if c < 32 || c >= 127 { return .None } }
+    let .Ok(body) = try std.enc.base64_decode_vec(field(request, "body"), .Standard) else { return .None }
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("$method $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n")
+    let .Ok(extra) = try std.json.decode<Map<str, str>>(headers) else { return .None }
+    let reserved: Vec<str> = ["host", "content-type", "content-length", "connection", "transfer-encoding", "upgrade", "expect", "trailer"]
+    for key in extra.keys_view() {
+        let lower = std.text.lower(key)
+        if reserved.contains(lower) || lower.starts_with("x-cloudtasks-") { continue }
+        if key == "" { return .None }
+        for c in lower.chars() {
+            if !(c >= 97 && c <= 122) && !(c >= 48 && c <= 57) && c != 45 && c != 95 { return .None }
+        }
+        let value = extra.lookup(key) ?? ""
+        for c in value.chars() { if c < 32 || c >= 127 { return .None } }
+        wire.push_str("$key: $value\r\n")
+    }
+    wire.push_str("Content-Type: $mime\r\nContent-Length: ${body.len()}\r\n")
+    wire.push_str("X-CloudTasks-QueueName: $queue\r\nX-CloudTasks-TaskName: $name\r\n")
+    wire.push_str("X-CloudTasks-TaskRetryCount: 0\r\nX-CloudTasks-TaskExecutionCount: 0\r\n\r\n")
+    wire.push_bytes(body)
+    .Some(Dispatch { name: name.clone(), port: port.to_u16(), wire })
+}
+
+fn tasks(mut s: Server, method: http.Method, path: str, data: [u8]) -> http.Response {
+    let p = path.split("/")
+    if (p.len() != 9 && p.len() != 10) || p[4] != "locations" || p[6] != "queues" || p[8] != "tasks" { return error(404) }
+    let key = path[4..].clone()
+    if p.len() == 10 {
+        if method is .Delete {
+            if s.tasks.remove(key).is_none() { return error(404) }
+            return json(200, "{}")
+        }
+        if !(method is .Get) { return error(405) }
+        let .Some(record) = s.tasks.lookup(key) else { return error(404) }
+        return json(200, move record)
+    }
+    if method is .Get {
+        let records: Vec<str> = []
+        for name in s.tasks.keys_view() {
+            if name.starts_with("$key/") { records.push(s.tasks.lookup(name) ?? "{}") }
+        }
+        return json(200, "{\"tasks\":[${std.text.join(records, ",")}]}" )
+    }
+    if !(method is .Post) { return error(405) }
+    let task = raw(data, "task", "{}")
+    if raw(data, "task", "") == "" { return error(400) }
+    let request = raw(task, "httpRequest", "{}")
+    s.serial += 1
+    let name = first(field(task, "name"), "$key/${s.serial}")
+    if !name.starts_with("$key/") || name.split("/").len() != 8 { return error(400) }
+    for c in name.chars() { if c <= 32 || c >= 127 { return error(400) } }
+    if s.tasks.contains(name) { return error(409) }
+    let fallback = if s.functions_port != 0 && p[3] == s.project {
+        "http://127.0.0.1:${s.functions_port}/${p[3]}/${p[5]}/${p[7]}"
+    } else { "" }
+    if fallback == "" && field(request, "url") == "" { return error(404) }
+    let .Some(job) = prepare(name, key[..key.len()-6], request, fallback) else { return error(400) }
+    if job.port == s.port { return error(400) }
+    let schedule = raw(task, "scheduleTime", "null")
+    let deadline = raw(task, "dispatchDeadline", "null")
+    let record = "{\"name\":${std.json.encode(name)},\"httpRequest\":$request,\"scheduleTime\":$schedule,\"dispatchDeadline\":$deadline}"
+    s.tasks.insert(name.clone(), record.clone())
+    s.outbox.push(move job)
+    json(200, move record)
+}

@@ -1,0 +1,47 @@
+namespace bloodport
+
+test "project admin routes isolate accounts with the same UID and email" {
+    let s = Server { port: 9099, project: "one" }
+    let root = "/identitytoolkit.googleapis.com/v1/projects"
+    let data = r#"{"localId":"a","email":"a@example.test","password":"secret123"}"#
+    for id in ["one", "two"] {
+        assert auth(mut s, .Post, "$root/$id/accounts", data).status == 200
+    }
+    assert auth(mut s, .Delete, "/emulator/v1/projects/two/accounts", "").status == 200
+    assert auth(mut s, .Post, "$root/one/accounts", data).status == 400
+    assert auth(mut s, .Post, "$root/two/accounts", data).status == 200
+    assert s.project == "one"
+}
+
+test "email links preserve query and fragment of the application continue URL" {
+    let s = Server { port: 9099 }
+    let body = r#"{"requestType":"EMAIL_SIGNIN","email":"a@example.test","continueUrl":"http://localhost:3000/home?tab=1#anchor"}"#
+    let sent = auth(mut s, .Post, "/identitytoolkit.googleapis.com/v1/accounts:sendOobCode", body)
+    let link = field(sent.body.as_bytes(), "oobLink")
+    assert link.starts_with("http://localhost:3000/home?tab=1&mode=signIn&oobCode=")
+    assert link.ends_with("&apiKey=fake#anchor")
+}
+
+test "linked federated providers survive a persisted account round trip" {
+    let s = Server { port: 9099 }
+    let path = "/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp"
+    let first = auth(mut s, .Post, path, r#"{"postBody":"rawId=subject-a&providerId=github.com"}"#)
+    let token = field(first.body.as_bytes(), "idToken")
+    let next = auth(mut s, .Post, path, "{\"idToken\":\"$token\",\"postBody\":\"rawId=subject-b&providerId=google.com\"}")
+    assert next.status == 200
+    let uid = field(first.body.as_bytes(), "localId")
+    let encoded = std.json.encode(stored_user(s.users.get(uid)?)?)
+    let restored = restore_user(std.json.decode<StoredUser>(encoded)?)
+    assert restored.identities.len() == 2
+    assert restored.identities[0].raw_id == "subject-a"
+    assert restored.identities[1].raw_id == "subject-b"
+}
+
+test "CLI validates port bounds and selective loading" {
+    assert (try options(["daemon", "--port", "65536"], "demo")) is .Err(_)
+    assert (try options(["functions", "--project", "demo", "--watch", ".", "--selective-load"], "demo")) is .Err(_)
+    let parsed = options(["emulators", "--watch", "functions", "--project", "demo", "--filter", "a", "--filter", "b", "--functions-port", "12345"], "ignored")?
+    assert parsed.filters.len() == 2
+    assert parsed.functions == 12345
+    assert parsed.project == "demo"
+}

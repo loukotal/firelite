@@ -1,0 +1,90 @@
+namespace bloodport
+
+fn email_codes(s: Server) -> http.Response {
+    let list: Vec<str> = []
+    for key in s.auth_state.actions.keys_view() {
+        if s.auth_state.actions.get_view(key) is .Some(a) { list.push(a.to_owned()) }
+    }
+    json(200, "{\"oobCodes\":[${std.text.join(list, ",")}]}")
+}
+
+fn email_send(mut s: Server, uid: str, data: [u8]) -> http.Response {
+    let kind = field(data, "requestType")
+    let email = std.text.lower(field(data, "email"))
+    let mode = "signIn"
+    if kind == "VERIFY_EMAIL" {
+        mode = "verifyEmail"
+        if uid != "" {
+            let .Some(u) = s.users.get_view(uid) else { return auth_error("INVALID_ID_TOKEN") }
+            email = u.email.clone()
+        }
+    } else if kind == "PASSWORD_RESET" {
+        mode = "resetPassword"
+    } else if kind != "EMAIL_SIGNIN" { return auth_error("INVALID_REQ_TYPE") }
+    if !email.contains("@") { return auth_error("INVALID_EMAIL") }
+    if kind != "EMAIL_SIGNIN" && find_user(s, "email", email) == "" { return auth_error("EMAIL_NOT_FOUND") }
+    s.serial += 1
+    let code = "firelite-oob-${s.serial}"
+    let project = ""
+    std.enc.push_percent(mut project, s.project, .Component)
+    let link = "http://127.0.0.1:${s.port}/emulator/action?mode=$mode&oobCode=$code&projectId=$project"
+    let continuation = field(data, "continueUrl")
+    if kind == "EMAIL_SIGNIN" && continuation != "" {
+        let pieces = continuation.split("#")
+        let separator = if pieces[0].contains("?") { "&" } else { "?" }
+        let fragment = continuation[pieces[0].len()..]
+        link = "${pieces[0]}${separator}mode=$mode&oobCode=$code&apiKey=fake$fragment"
+    }
+    let action = "{\"requestType\":\"$kind\",\"oobCode\":\"$code\"${attr("email", email)}${attr("oobLink", link)}${attr("continueUrl", field(data, "continueUrl"))}}"
+    s.auth_state.actions.insert(code.clone(), action.clone())
+    json(200, move action)
+}
+
+fn visit_action(mut s: Server, query: str) -> http.Response {
+    let code = param(query, "oobCode")
+    if code == "" { return auth_error("MISSING_OOB_CODE") }
+    let .Some(action) = s.auth_state.actions.lookup(code) else { return auth_error("INVALID_OOB_CODE") }
+    let mode = first(param(query, "mode"), "action")
+    let kind = field(action, "requestType")
+    let verify = mode == "verifyEmail" && kind == "VERIFY_EMAIL"
+    if verify {
+        let outcome = email_action(mut s, code, "", b"")
+        if outcome.status != 200 { return outcome }
+    }
+    let details = "${attr("mode", mode)}${attr("projectId", s.project)}${attr("email", field(action, "email"))}"
+    json(200, "{\"emailVerified\":$verify$details${attr("requestType", kind)}${attr("oobCode", code)}}")
+}
+
+fn email_action(mut s: Server, code: str, path: str, data: [u8]) -> http.Response {
+    let .Some(action) = s.auth_state.actions.lookup(code) else { return auth_error("INVALID_OOB_CODE") }
+    let email = field(action, "email")
+    let kind = field(action, "requestType")
+    let uid = find_user(s, "email", email)
+    if kind == "EMAIL_SIGNIN" {
+        if path == "" { return json(200, move action) }
+        if !path.ends_with(":signInWithEmailLink") || std.text.lower(field(data, "email")) != email { return auth_error("INVALID_OOB_CODE") }
+        if uid == "" { uid = next_uid(mut s) }
+        let u = s.users.lookup(uid) ?? User { uid: uid.clone(), email: email.clone() }
+        u.verified = true
+        s.users.insert(uid.clone(), move u)
+        let _ = s.auth_state.actions.remove(code)
+        return sign_in(mut s, uid, "password", "")
+    }
+    let .Some(u) = s.users.lookup(uid) else { return auth_error("USER_NOT_FOUND") }
+    if kind == "PASSWORD_RESET" {
+        if path != "" && !path.ends_with(":resetPassword") { return auth_error("INVALID_OOB_CODE") }
+        let password = field(data, "newPassword")
+        if password == "" { return json(200, move action) }
+        if password.len() < 6 { return auth_error("WEAK_PASSWORD") }
+        u.password = auth_digest(password)
+        u.since = "${s.now}"
+        revoke(mut s, uid)
+    } else {
+        if path != "" && !path.ends_with(":update") { return auth_error("INVALID_OOB_CODE") }
+        u.verified = true
+    }
+    let _ = s.auth_state.actions.remove(code)
+    let result = profile(u)
+    s.users.insert(uid.clone(), move u)
+    json(200, move result)
+}

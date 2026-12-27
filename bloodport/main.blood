@@ -1,0 +1,126 @@
+namespace bloodport
+
+struct Server {
+    objects: Map<str, Object> = Map.new<str, Object>(),
+    sessions: Map<str, Upload> = Map.new<str, Upload>(),
+    serial: u64 = 0,
+    port: u16,
+    project: str = "demo-firelite",
+    functions_port: u16 = 0,
+    auth_state: AuthState = AuthState {},
+    projects: Map<str, ProjectAccounts> = Map.new<str, ProjectAccounts>(),
+    console: str = "",
+    dirty: bool = false,
+    events: Vec<Dispatch> = [],
+    now: i64 = 0, wall_ms: i64 = 0,
+    users: Map<str, User> = Map.new<str, User>(),
+    tokens: Map<str, str> = Map.new<str, str>(),
+    dispatch_local: bool = false,
+    tasks: Map<str, str> = Map.new<str, str>(),
+    outbox: Vec<Dispatch> = [],
+    resources: Map<str, str> = Map.new<str, str>(),
+    queues: Map<str, Queue> = Map.new<str, Queue>(),
+}
+
+fn text(data: [u8]) -> str {
+    try { std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => "" }
+}
+
+fn header(rx: [u8], head: http.RequestHead, name: str) -> str {
+    let .Ok(span) = try http.header(rx, head, name) else { return "" }
+    let at = span.off.to_u64()
+    text(rx[at..at + span.len.to_u64()])
+}
+
+fn decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+fn param(query: str, key: str) -> str {
+    for kv in query.split("&") {
+        if kv.starts_with("$key=") { return decode(kv[key.len()+1..].clone().replace("+", " ")) }
+    }
+    ""
+}
+
+fn json(status: u16, move data: str) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: "", body: .Text(move data) }
+}
+
+fn error(status: u16) -> http.Response {
+    json(status, "{\"error\":{\"code\":$status}}")
+}
+
+impl http.Handler for Server {
+    fn check_head(mut s: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut s: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let target = http.target(rx, req.head)
+        let split = req.head.path_len.to_u64()
+        if split > target.len() || !target.is_char_boundary(split) {
+            http.write_bytes_response(mut tx, 400, "text/plain", b"", date, true)
+            return
+        }
+        let path = target[..split].clone()
+        let query = if split < target.len() { target[split+1..].clone() } else { "" }
+        let at = req.body.off.to_u64()
+        let data = rx[at..at + req.body.len.to_u64()]
+        let queued = s.outbox.len()
+        let response = if req.head.method is .Options {
+            http.Response.text(204, "")
+        } else if path == "/__/health" {
+            http.Response.text(200, "ok")
+        } else if path == "/__/ui" && req.head.method is .Get {
+            http.Response { status: 200, content_type: "text/html; charset=utf-8", headers: "", body: .Text(s.console.clone()) }
+        } else if is_auth_route(path) {
+            let result = auth_request(mut s, req.head.method, path, query, data)
+            if result.status < 300 && (!(req.head.method is .Get) || path == "/emulator/action") { s.dirty = true }
+            result
+        } else if path.starts_with("/v2/projects/") || path.starts_with("/projects/") {
+            if s.dispatch_local && header(rx, req.head, "origin") == "" {
+                let route = if path.starts_with("/projects/") { "/v2$path" } else { path.clone() }
+                tasks(mut s, req.head.method, route, data)
+            } else { error(403) }
+        } else if path.starts_with("/google.pubsub.v1.") || path.starts_with("/v1/projects/") || (path.starts_with("/emulator/v1/projects/") && path.ends_with("/pubsub")) {
+            pubsub(mut s, req.head.method, path, data)
+        } else {
+            storage(mut s, req.head, rx, path, query, data)
+        }
+        response.headers.push("Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: authorization, content-type, x-client-version, x-firebase-gmpid, x-firebase-appcheck, x-firebase-client, x-firebase-locale, x-firebase-client-log-type, x-goog-api-client, x-goog-api-key, x-goog-firebase-installations-auth, x-firebase-storage-version, x-goog-upload-offset, x-goog-upload-command, x-goog-upload-protocol, x-goog-upload-header-content-type, x-goog-upload-header-content-length\r\nAccess-Control-Expose-Headers: x-goog-upload-url, x-goog-upload-status, x-goog-upload-size-received\r\n")
+        let start = tx.len()
+        http.write_response(mut tx, move response, date, close, .Full)
+        if s.outbox.len() > queued {
+            s.outbox[queued].start = start
+            s.outbox[queued].end = tx.len()
+        }
+    }
+}
+
+fn is_auth_route(path: str) -> bool {
+    if path.starts_with("/identitytoolkit.googleapis.com/") || path.starts_with("/securetoken.googleapis.com/") { return true }
+    if path == "/emulator/action" || path.starts_with("/emulator/auth/") { return true }
+    if !path.starts_with("/emulator/v1/projects/") { return false }
+    let parts = path.split("/")
+    parts.len() >= 6 && (parts[5] == "accounts" || parts[5] == "oobCodes" || parts[5] == "verificationCodes")
+}
+
+// Function workers are separate processes. The pure HTTP handlers enqueue
+// CloudEvents; the reactor sends them only after releasing the request borrow.
+fn queue_event(mut s: Server, kind: str, resource: str, payload: str) {
+    if s.functions_port == 0 { return }
+    let storage_event = kind == "storage"
+    let source = if storage_event { "//storage.googleapis.com/projects/_/buckets/$resource" } else { "//pubsub.googleapis.com/$resource" }
+    let event_type = if storage_event { "google.cloud.storage.object.v1.finalized" } else { "google.cloud.pubsub.topic.v1.messagePublished" }
+    let data = if storage_event { payload.clone() } else { "{\"message\":$payload}" }
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns: s.now * 1_000_000_000 })
+    s.serial += 1
+    if !storage_event && !resource.starts_with("projects/${s.project}/topics/") { return }
+    let id = std.json.encode(if storage_event { "firelite-${s.serial}" } else { field(payload, "messageId") })
+    let extra = if storage_event { attr("subject", "objects/${field(payload, "name")}") } else { ",\"datacontenttype\":\"application/json\"" }
+    let body = "{\"id\":$id$extra,\"type\":\"$event_type\",\"specversion\":\"1.0\",\"time\":\"$time\",\"source\":${std.json.encode(source)},\"data\":$data}"
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("POST /__/events HTTP/1.1\r\nHost: 127.0.0.1:${s.functions_port}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    wire.push_str(body)
+    s.events.push(Dispatch { name: id, port: s.functions_port, wire })
+}

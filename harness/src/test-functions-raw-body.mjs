@@ -21,13 +21,11 @@ await symlink(
 );
 await writeFunctionSource("initial");
 
+const binary = process.env.FIRELITE_BIN;
 const functions = spawn(
-  "cargo",
+  binary || "cargo",
   [
-    "run",
-    "-p",
-    "firelite",
-    "--",
+    ...(binary ? [] : ["run", "-p", "firelite", "--"]),
     "functions",
     "--project",
     "demo-firelite",
@@ -36,7 +34,11 @@ const functions = spawn(
     "--port",
     String(port),
     "--watch",
-    functionsDir
+    functionsDir,
+    "--filter",
+    "api",
+    "--filter",
+    "group"
   ],
   {
     cwd: repoRoot,
@@ -54,6 +56,13 @@ functions.stderr.on("data", (chunk) => {
 
 try {
   await waitForHealth();
+
+  const nested = await fetch(`${endpoint}/a%20b?x=1&x=2`);
+  assert.equal((await nested.json()).url, "/a%20b?x=1&x=2");
+  const group = await fetch(`${baseUrl}/demo-firelite/us-central1/group-public`);
+  assert.equal(await group.text(), "group");
+  const excluded = await fetch(`${baseUrl}/demo-firelite/us-central1/apiExtra`);
+  assert.equal(excluded.status, 404);
 
   const jsonPayload = '{\n  "message": "preserve spacing",\n  "count": 2\n}\n';
   const json = await invoke(jsonPayload, "application/json");
@@ -153,6 +162,7 @@ app.use(express.raw({ type: "*/*" }));
 app.all("*", (req, res) => {
   res.json({
     sourceVersion: ${JSON.stringify(sourceVersion)},
+    url: req.originalUrl,
     rawBodyIsBuffer: Buffer.isBuffer(req.rawBody),
     rawBodyBytes: Array.from(req.rawBody),
     body: req.body ?? null,
@@ -160,6 +170,10 @@ app.all("*", (req, res) => {
   });
 });
 
+exports.group = { public: (req, res) => res.end("group") };
+exports.group.public.__endpoint = { platform: "gcfv2", httpsTrigger: {} };
+exports.apiExtra = (req, res) => res.end("excluded");
+exports.apiExtra.__trigger = { httpsTrigger: {} };
 exports.api = app;
 exports.api.__trigger = {
   name: "api",

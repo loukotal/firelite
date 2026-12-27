@@ -1,0 +1,37 @@
+namespace bloodport
+
+test "configured Auth project owns its tokens and single-use phone codes" {
+    let s = Server { port: 9099, project: "demo-phone" }
+    let base = "/identitytoolkit.googleapis.com/v1/accounts"
+    let sent = auth(mut s, .Post, "$base:sendVerificationCode", r#"{"phoneNumber":"+15555550124"}"#)
+    let session = field(sent.body.as_bytes(), "sessionInfo")
+    let other = auth(mut s, .Get, "/emulator/v1/projects/demo-firelite/verificationCodes", "")
+    assert raw(other.body.as_bytes(), "verificationCodes", "") == "[]"
+    let listed = auth(mut s, .Get, "/emulator/v1/projects/demo-phone/verificationCodes", "")
+    let codes = std.json.Cursor.new(listed.body.as_bytes()).field("verificationCodes")?
+    let entry = codes.next_elem()?.unwrap_or(std.json.Cursor.new("{}"))
+    assert field(entry.raw()?, "sessionInfo") == session
+    let body = "{\"sessionInfo\":\"$session\",\"code\":\"${field(entry.raw()?, "code")}\"}"
+    let result = auth(mut s, .Post, "$base:signInWithPhoneNumber", body)
+    assert result.status == 200
+    assert field(result.body.as_bytes(), "phoneNumber") == "+15555550124"
+    let claims = jwt_body(field(result.body.as_bytes(), "idToken"))
+    assert field(claims, "aud") == s.project
+    assert auth(mut s, .Post, "$base:signInWithPhoneNumber", body).status == 400
+}
+
+test "persisted admin account retains password digest and claims but not sessions" {
+    let s = Server { port: 9099, project: "demo-admin" }
+    let url = "/identitytoolkit.googleapis.com/v1/projects/demo-admin/accounts"
+    let create = r#"{"localId":"alice","email":"alice@example.test","password":"test-password","customAttributes":"{\"admin\":true}"}"#
+    assert auth(mut s, .Post, url, create).status == 200
+    let saved = std.json.encode(s.users.get("alice")?)
+    assert !saved.contains("test-password")
+    let loaded = Server { port: 9099, project: "demo-admin" }
+    loaded.users.insert("alice", std.json.decode<User>(saved)?)
+    let login = auth(mut loaded, .Post, "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword", create)
+    assert login.status == 200
+    let claims = jwt_body(field(login.body.as_bytes(), "idToken"))
+    assert field(claims, "aud") == loaded.project
+    assert raw(claims, "admin", "") == "true"
+}

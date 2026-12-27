@@ -1,0 +1,51 @@
+namespace bloodport
+
+fn flush(mut net: Network, mut s: Server, opts: Options)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if s.dirty && opts.persist != "" { persist(mut s, opts.persist, "save")? }
+    s.dirty = false
+    if !s.events.is_empty() { net.send_jobs(std.mem.replace(mut s.events, [])) }
+}
+
+fn run(opts: Options) needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs } fails { std.sys.IoError } {
+    let full = opts.command == "emulators"
+    let s = Server { project: opts.project.clone(), port: opts.auth, dispatch_local: full || opts.dispatch_local }
+    if opts.command == "reset" { persist(mut s, opts.persist, "reset")?; return }
+    let assets = asset_dir()?
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer { let _ = try signals.close() }
+    if opts.command == "functions" {
+        let worker = start_worker(opts, assets)?
+        defer worker.abort()
+        while std.sys.Signals.wait(signals, .Some(200_000_000))?.is_none() { check_child(mut worker, "functions")? }
+        return
+    }
+    let console = "$assets/../crates/firelite/src/console.html"
+    if std.sys.Fs.exists(console)? {
+        s.console = try { std.sys.Fs.read_text(console)? } catch { std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: console.clone() }, _ => ? }
+    }
+    // Never reissue a previous process's short-lived refresh IDs after restart.
+    s.serial = std.sys.Clock.wall().ns.to_u64() / 1000
+    if opts.persist != "" { persist(mut s, opts.persist, "load")? }
+    let net = Network { poll: std.sys.Poll.open()? }
+    defer net.close()
+    net.bind(opts.auth)?
+    if full {
+        s.functions_port = opts.functions
+        if opts.storage != opts.auth { net.bind(opts.storage)? }
+        net.bind(opts.tasks)?
+        net.bind(opts.pubsub)?
+        let worker = start_worker(opts, assets)?
+        defer worker.abort()
+        while std.sys.Signals.try_recv(signals)?.is_none() {
+            check_child(mut worker, "functions")?
+            net.tick(mut s)?
+            flush(mut net, mut s, opts)?
+        }
+    } else {
+        while std.sys.Signals.try_recv(signals)?.is_none() {
+            net.tick(mut s)?
+            flush(mut net, mut s, opts)?
+        }
+    }
+}

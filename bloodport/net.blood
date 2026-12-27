@@ -1,0 +1,188 @@
+namespace bloodport
+
+// One readiness queue across all emulator ports. A unique token per accepted
+// socket keeps deferred events from reaching a reused descriptor.
+struct Client {
+    fd: i32, port: u16, conn: http.Conn,
+    detected: bool = false, h2: Option<http.H2Conn> = .None,
+    writing: bool = false, deadline: u64,
+    pending: u64 = 0, failed: Map<u64, u64> = Map.new<u64, u64>(),
+}
+
+struct Network {
+    poll: std.sys.Poller,
+    ports: Map<u64, u16> = Map.new<u64, u16>(),
+    clients: Map<u64, Client> = Map.new<u64, Client>(),
+    deliveries: Map<u64, Delivery> = Map.new<u64, Delivery>(),
+    ready: Vec<std.sys.PollEvent> = [],
+    serial: u64 = 65536, sweep: u64 = 0,
+    config: http.Config = http.Config { max_body: 16777216 },
+    date: http.DateCache = http.DateCache.new(),
+}
+
+fn Network.bind(mut net: Network, port: u16) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = http.listen(port)?
+    errdefer { let _ = try std.sys.Net.close(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let raw = fd.borrow().raw_fd()
+    std.sys.Poll.register(mut net.poll, raw, std.sys.Token { raw: raw.to_u64() }, std.sys.Interest.of(.Readable))?
+    net.ports.insert(raw.to_u64(), port)
+    let _ = std.os.into_raw(move fd)
+}
+
+fn Network.close(mut net: Network) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.close(mut net.poll)
+    for key in net.ports.keys_view() { let _ = try std.sys.Net.close(std.os.from_raw(key.to_i32())) }
+    for key in net.deliveries.keys_view() {
+        if net.deliveries.get_view(key) is .Some(job) { let _ = try std.sys.Net.close(std.os.from_raw(job.fd)) }
+    }
+    for key in net.clients.keys_view() {
+        if net.clients.get_view(key) is .Some(client) { let _ = try std.sys.Net.close(std.os.from_raw(client.fd)) }
+    }
+}
+
+fn Network.accept(mut net: Network, listener: u64, port: u16, ms: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let socket = std.os.from_raw(listener.to_i32())
+    defer { let _ = std.os.into_raw(move socket) }
+    let .Ok(fd) = try std.sys.Net.accept_nonblocking(socket) else { return }
+    if net.clients.len() >= 1024 { let _ = try std.sys.Net.close(move fd); return }
+    errdefer { let _ = try std.sys.Net.close(move fd) }
+    net.serial += 1
+    let token = std.sys.Token { raw: net.serial }
+    std.sys.Poll.register_fd(mut net.poll, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+    let raw = std.os.into_raw(move fd)
+    net.clients.insert(net.serial, Client { fd: raw, port, conn: http.Conn.open(net.config, ms), deadline: ms + net.config.idle_ms })
+}
+
+fn rpc_message(mut s: Server, message: http.H2Message) -> http.H2Message {
+    let path = ""
+    let method = ""
+    for header in message.headers {
+        if header.named(":path") { path = text(header.value) }
+        if header.named(":method") { method = text(header.value) }
+    }
+    let result = if method == "POST" && path.starts_with("/google.pubsub.v1.") {
+        pubsub_rpc(mut s, path, message.body)
+    } else { grpc_reply(12, b"") }
+    let status = result.header("grpc-status") ?? "13"
+    let response = http.H2Message.response(200, result.body.as_bytes())
+    response.headers.push(http.H2Field.new("content-type", "application/grpc"))
+    response.trailers.push(http.H2Field.new("grpc-status", status))
+    response
+}
+
+fn receive_h2(mut s: Server, mut h2: http.H2Conn, mut conn: http.Conn) fails { http.H2Error } {
+    let pos = 0u64
+    while pos < conn.rx.len() {
+        let .Some(event) = h2.receive(conn.rx.view_of(), mut pos, mut conn.tx)? else { break }
+        if event is .Message { stream, message } {
+            h2.respond(stream, rpc_message(mut s, message), mut conn.tx)?
+        }
+    }
+    let left = conn.rx.len() - pos
+    if left > 0 { conn.rx.copy_within(0, pos, left) }
+    conn.rx.truncate(left)
+}
+
+fn drive(mut client: Client, mut s: Server, cfg: http.Config, now: http.Now, event: std.sys.PollEvent) -> bool needs { std.sys.Net } {
+    let socket = http.SocketTransport { listener: -1 }
+    if event.error { return false }
+    if event.readable && !client.writing {
+        match socket.read(client.fd, mut client.conn.rx) {
+            .Ended => return false,
+            .Failed => return false,
+            .Blocked => return true,
+            .Moved { .. } => {},
+        }
+        if !client.detected {
+            if client.conn.rx.len() < 4 { return true }
+            client.detected = true
+            if std.bytes.find(client.conn.rx.view_of(), 0, 4, b"PRI ") == 0 {
+                let config = http.H2Config { max_body: cfg.max_body, max_buffered: cfg.max_body * 2 }
+                client.h2 = .Some(http.H2Conn.open(.Server, config, mut client.conn.tx))
+            }
+        }
+        if std.mem.replace(mut client.h2, .None) is .Some(h2) {
+            if (try receive_h2(mut s, mut h2, mut client.conn)).is_err() { return false }
+            client.h2 = .Some(move h2)
+        } else {
+            http.received_with(mut client.conn, mut s, cfg, now)
+        }
+    }
+    if !s.outbox.is_empty() { return true }
+    if client.conn.sent < client.conn.tx.len() {
+        match socket.write(client.fd, client.conn.tx, client.conn.sent) {
+            .Ended => return false,
+            .Failed => return false,
+            .Blocked => {},
+            .Moved { n } => {
+                if client.h2.is_some() {
+                    client.conn.sent += n
+                    if client.conn.sent == client.conn.tx.len() {
+                        client.conn.tx.clear()
+                        client.conn.sent = 0
+                    }
+                } else {
+                    http.wrote(mut client.conn, n, cfg, now.ms)
+                    if client.conn.owed() { http.received_with(mut client.conn, mut s, cfg, now) }
+                }
+            },
+        }
+    }
+    let phase = client.conn.phase()
+    if phase is .Closed || phase is .Closing { .. } { return false }
+    client.writing = client.conn.sent < client.conn.tx.len()
+    client.deadline = if client.h2.is_some() { now.ms + cfg.idle_ms } else { phase.deadline() ?? now.ms + cfg.idle_ms }
+    !event.hangup || client.writing
+}
+
+fn Network.drop_fd(mut net: Network, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister(mut net.poll, fd)
+    let _ = try std.sys.Net.close(std.os.from_raw(fd))
+}
+
+fn Network.tick(mut net: Network, mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Poll.wait(mut net.poll, mut net.ready, .Some(100_000_000))?
+    let now = net.date.now()
+    s.wall_ms = std.sys.Clock.wall().ns / 1_000_000
+    s.now = s.wall_ms / 1000
+    for i in 0..net.ready.len() {
+        let event = net.ready[i]
+        let key = event.token.raw
+        if net.ports.lookup(key) is .Some(port) {
+            net.accept(key, port, now.ms)?
+            continue
+        }
+        let .Some(c) = net.clients.remove(key) else { net.progress(event); continue }
+        if c.pending != 0 { net.clients.insert(key, move c); continue }
+        s.port = c.port
+        let before = c.writing
+        if !drive(mut c, mut s, net.config, now, event) { net.drop_fd(c.fd); continue }
+        if !s.outbox.is_empty() {
+            // Suspend only this caller. The target handler can use the other listeners.
+            let jobs = std.mem.replace(mut s.outbox, [])
+            c.pending = jobs.len()
+            c.deadline = now.ms + 32_000
+            let _ = try std.sys.Poll.deregister(mut net.poll, c.fd)
+            net.clients.insert(key, move c)
+            net.send_jobs(move jobs, key)
+            continue
+        }
+        if before != c.writing {
+            let interest = if c.writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+            if (try std.sys.Poll.modify(mut net.poll, c.fd, event.token, interest)).is_err() { net.drop_fd(c.fd); continue }
+        }
+        net.clients.insert(key, move c)
+    }
+    if now.ms >= net.sweep {
+        net.sweep = now.ms + 1000
+        net.expire_jobs(now.ms)
+        let stale: Vec<u64> = []
+        for key in net.clients.keys_view() {
+            if net.clients.get_view(key) is .Some(c) { if now.ms >= c.deadline { stale.push(key) } }
+        }
+        for key in stale {
+            if net.clients.remove(key) is .Some(c) { net.drop_fd(c.fd) }
+        }
+    }
+}

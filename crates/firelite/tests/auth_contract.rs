@@ -2646,11 +2646,16 @@ async fn auth_users_persist_across_app_restarts_and_can_be_reset() {
     std::fs::remove_file(database).unwrap();
 }
 
+mod support;
+
 async fn spawn_app() -> String {
     spawn_app_for_project("demo-firelite").await
 }
 
 async fn spawn_app_for_project(project_id: &str) -> String {
+    if let Some(url) = support::external_url() {
+        return url;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = server::app_for_project(project_id.to_string());

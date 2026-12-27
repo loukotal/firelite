@@ -1,0 +1,129 @@
+namespace bloodport
+
+struct Options {
+    command: str, project: str, watch: str = "", persist: str = "",
+    auth: u16 = 9099, storage: u16 = 9199, pubsub: u16 = 8085,
+    tasks: u16 = 9899, functions: u16 = 5001,
+    filters: Vec<str> = [], selective: bool = false, reload: bool = true,
+    dispatch_local: bool = false,
+}
+
+struct Usage { message: str }
+
+fn parse_port(value: str) -> u16 fails { Usage } {
+    let number: Option<u64> = try std.num.parse_u64(value)
+    let n = number ?? 0
+    if n < 1 || n > 65535 { fail Usage { message: "invalid port: $value" } }
+    n.to_u16()
+}
+
+fn options(args: Vec<str>, project: str) -> Options fails { Usage } {
+    let cmd = args.get_cloned(0) ?? ""
+    if cmd != "daemon" && cmd != "reset" && cmd != "functions" && cmd != "emulators" {
+        fail Usage { message: "expected daemon, reset, functions or emulators" }
+    }
+    let opts = Options { command: cmd.clone(), project: project.clone() }
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--no-reload" { opts.reload = false; continue }
+        if arg == "--selective-load" { opts.selective = true; continue }
+        if arg == "--dispatch-local" { opts.dispatch_local = true; continue }
+        let .Some(value) = args.get_cloned(i) else { fail Usage { message: "missing value for $arg" } }
+        i += 1
+        match arg {
+            "--project" => { opts.project = value },
+            "--watch" => { opts.watch = value },
+            "--filter" => { opts.filters.push(move value) },
+            "--persist" => { opts.persist = value },
+            "--host" => { if value != "127.0.0.1" { fail Usage { message: "only IPv4 loopback is supported" } } },
+            "--port" => { if cmd == "functions" { opts.functions = parse_port(value)? } else { opts.auth = parse_port(value)? } },
+            "--auth-port" => { opts.auth = parse_port(value)? },
+            "--storage-port" => { opts.storage = parse_port(value)? },
+            "--tasks-port" => { opts.tasks = parse_port(value)? },
+            "--pubsub-port" => { opts.pubsub = parse_port(value)? },
+            "--functions-port" => { opts.functions = parse_port(value)? },
+            _ => fail Usage { message: "unknown flag: $arg" },
+        }
+    }
+    if cmd == "reset" && opts.persist == "" { fail Usage { message: "reset requires --persist" } }
+    if cmd != "daemon" && (!args.contains("--project") || opts.project == "") { fail Usage { message: "missing --project" } }
+    if (cmd == "emulators" || cmd == "functions") && opts.watch == "" { fail Usage { message: "missing --watch" } }
+    if opts.selective && opts.filters.is_empty() { fail Usage { message: "--selective-load requires --filter" } }
+    opts
+}
+
+fn asset_dir() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if std.sys.Env.var("FIRELITE_BLOOD_DIR") is .Some(path) { return path.clone() }
+    let exe = std.sys.Process.self_path()?
+    let .Ok(dir) = try std.path.parent(exe) else { return "bloodport" }
+    for path in ["$dir/../../bloodport", "$dir/../bloodport", "$dir/bloodport", dir.clone()] {
+        if std.sys.Fs.exists("$path/package.blood")? { return std.path.normalize(path) }
+    }
+    "bloodport"
+}
+
+fn start_worker(opts: Options, assets: str) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command("node")
+    let args: Vec<str> = ["$assets/functions.cjs"]
+    for arg in ["--project", opts.project.clone(), "--watch", opts.watch.clone(), "--host", "127.0.0.1", "--port", "${opts.functions}"] { args.push(arg.clone()) }
+    for filter in opts.filters {
+        args.push("--filter")
+        args.push(filter.clone())
+    }
+    if !opts.reload { args.push("--no-reload") }
+    if opts.selective { args.push("--selective-load") }
+    if opts.command == "emulators" {
+        let env: Vec<str> = []
+        let patched: Vec<str> = ["FIREBASE_AUTH_EMULATOR_HOST", "FIREBASE_STORAGE_EMULATOR_HOST", "STORAGE_EMULATOR_HOST", "PUBSUB_EMULATOR_HOST", "CLOUD_TASKS_EMULATOR_HOST", "FIREBASE_FUNCTIONS_PORT", "GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT"]
+        for (key, value) in std.sys.Env.vars() {
+            if !patched.contains(key) { env.push("$key=$value") }
+        }
+        env.push("FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:${opts.auth}")
+        env.push("FIREBASE_STORAGE_EMULATOR_HOST=127.0.0.1:${opts.storage}")
+        env.push("STORAGE_EMULATOR_HOST=http://127.0.0.1:${opts.storage}")
+        env.push("PUBSUB_EMULATOR_HOST=127.0.0.1:${opts.pubsub}")
+        env.push("CLOUD_TASKS_EMULATOR_HOST=127.0.0.1:${opts.tasks}")
+        env.push("FIREBASE_FUNCTIONS_PORT=${opts.functions}")
+        env.push("GCLOUD_PROJECT=${opts.project}")
+        env.push("GOOGLE_CLOUD_PROJECT=${opts.project}")
+        cmd.env = .Some(move env)
+    }
+    cmd.args = move args
+    let streams = std.sys.SpawnOptions.piped()
+    streams.stdin = .Null
+    streams.stdout = .Inherit
+    streams.stderr = .Inherit
+    std.sys.spawn_io(cmd, streams)?
+}
+
+fn check_child(mut child: std.sys.IoChild, service: str) fails { std.sys.IoError } {
+    if child.try_wait()?.is_some() {
+        fail std.sys.IoError { kind: .Invalid, path: "$service worker exited" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let project = std.sys.Env.var("GCLOUD_PROJECT") ?? (std.sys.Env.var("GOOGLE_CLOUD_PROJECT") ?? "demo-firelite")
+        if args.contains("--version") || args.contains("-V") {
+            let _ = try std.sys.Stdio.write_out("firelite 0.9.0\n")
+            return 0
+        }
+        if args.contains("--help") || args.contains("-h") {
+            let _ = try std.sys.Stdio.write_out("firelite daemon [--project ID] [--port PORT] [--persist FILE] [--dispatch-local]\nfirelite reset --project ID --persist FILE\nfirelite functions --project ID --watch DIR [--port PORT] [--filter NAME] [--selective-load] [--no-reload]\nfirelite emulators --project ID --watch DIR [--filter NAME] [--selective-load] [--no-reload] [--persist FILE] [--auth-port PORT] [--storage-port PORT] [--tasks-port PORT] [--pubsub-port PORT] [--functions-port PORT]\n")
+            return 0
+        }
+        try {
+            let opts = options(args, project)?
+            run(opts)?
+            0u8
+        } catch {
+            Usage { message } => { std.sys.Stdio.eprintln("firelite: $message (try --help)"); 2u8 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("firelite: $path ($kind)"); 1u8 },
+        }
+    }
+}

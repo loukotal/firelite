@@ -1,0 +1,98 @@
+namespace bloodport
+
+// SQLite schema and wire names match Firelite's Rust UserRecord. Only durable
+// accounts cross this boundary, never sessions, OOB actions, or phone codes.
+@derive(std.Json)
+struct StoredUser {
+    local_id: str, email: str,
+    display_name: Option<str>, photo_url: Option<str>, phone_number: Option<str>,
+    custom_attributes: Option<str>, disabled: bool, email_verified: bool,
+    password_hash: Option<str>, valid_since_secs: u64,
+    mfa_info: Vec<std.json.Value>, providers: Vec<Identity>,
+    created_at_ms: u64, last_login_at_ms: Option<u64>,
+}
+
+fn optional_text(value: str) -> Option<str> {
+    if value == "" { .None } else { .Some(value.clone()) }
+}
+
+fn stored_user(u: User) -> StoredUser fails { std.json.Bad } {
+    let providers = u.identities.clone()
+    if u.password != "" {
+        providers.push(Identity { provider_id: "password", raw_id: u.uid.clone(), email: u.email.clone() })
+    }
+    if u.phone != "" {
+        providers.push(Identity { provider_id: "phone", raw_id: u.phone.clone() })
+    }
+    let since: Option<u64> = try std.num.parse_u64(u.since)
+    StoredUser {
+        local_id: u.uid.clone(), email: u.email.clone(), display_name: optional_text(u.name),
+        photo_url: optional_text(u.photo), phone_number: optional_text(u.phone),
+        custom_attributes: optional_text(u.attrs), disabled: u.disabled, email_verified: u.verified,
+        password_hash: optional_text(u.password), valid_since_secs: since ?? 0,
+        mfa_info: std.json.decode<Vec<std.json.Value>>(u.factors)?, providers,
+        created_at_ms: u.created_ms, last_login_at_ms: u.last_login_ms,
+    }
+}
+
+fn restore_user(stored: StoredUser) -> User {
+    let identities: Vec<Identity> = []
+    for id in stored.providers {
+        if id.provider_id != "password" && id.provider_id != "phone" { identities.push(id.clone()) }
+    }
+    User {
+        uid: stored.local_id.clone(), email: stored.email.clone(), password: stored.password_hash.clone() ?? "",
+        verified: stored.email_verified, name: stored.display_name.clone() ?? "", photo: stored.photo_url.clone() ?? "",
+        phone: stored.phone_number.clone() ?? "", disabled: stored.disabled, attrs: stored.custom_attributes.clone() ?? "",
+        since: "${stored.valid_since_secs}", factors: std.json.encode(stored.mfa_info), identities,
+        created_ms: stored.created_at_ms, last_login_ms: stored.last_login_at_ms,
+    }
+}
+
+fn save_users(mut db: bsqlite.Database, project: str, users: Map<str, User>)
+    needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
+    let records: Vec<StoredUser> = []
+    for uid in users.keys_view() {
+        if users.get_view(uid) is .Some(u) { records.push(stored_user(u)?) }
+    }
+    let _ = db.exec_params("DELETE FROM auth_projects WHERE project_id = ?", [bsqlite.OwnedVal.text(project)])?
+    let _ = db.exec_params("INSERT INTO auth_projects (project_id, users_json) VALUES (?, ?)",
+        [bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.text(std.json.encode(records))])?
+}
+
+fn database(mut s: Server, path: str, action: str) needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer db.close()
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS auth_projects (project_id TEXT PRIMARY KEY NOT NULL, users_json TEXT NOT NULL)")?
+    if action == "reset" {
+        let _ = db.exec_params("DELETE FROM auth_projects WHERE project_id = ?", [bsqlite.OwnedVal.text(s.project)])?
+        return
+    }
+    if action == "load" {
+        let result = db.query("SELECT project_id, users_json FROM auth_projects")?
+        for row in 0..result.len() {
+            let .Some(project_cell) = result.cell(row, 0) else { fail bsqlite.Error.Corrupt }
+            let .Some(users_cell) = result.cell(row, 1) else { fail bsqlite.Error.Corrupt }
+            let .Some(project) = project_cell.as_str() else { fail bsqlite.Error.Corrupt }
+            let records = std.json.decode<Vec<StoredUser>>(users_cell.as_str() ?? "")?
+            let accounts = ProjectAccounts {}
+            for record in records { accounts.users.insert(record.local_id.clone(), restore_user(record)) }
+            if project == s.project { switch_accounts(mut s, mut accounts) }
+            else { s.projects.insert(project.clone(), move accounts) }
+        }
+        return
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    save_users(mut db, s.project, s.users)?
+    for project in s.projects.keys_view() {
+        if s.projects.get_view(project) is .Some(accounts) { save_users(mut db, project, accounts.users)? }
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+fn persist(mut s: Server, path: str, action: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { database(mut s, path, action)? } catch {
+        std.json.Bad { .. } => fail std.sys.IoError { kind: .Invalid, path: "invalid Auth state: $path" },
+        _ => fail std.sys.IoError { kind: .Invalid, path: "SQLite $action failed: $path" },
+    }
+}

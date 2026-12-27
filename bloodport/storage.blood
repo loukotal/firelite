@@ -1,0 +1,179 @@
+namespace bloodport
+
+struct Object { info: str, data: Vec<u8> }
+struct Upload {
+    bucket: str, name: str, mime: str, custom: str,
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    expected: str = "", received: u64 = 0, done: bool = false,
+}
+
+fn field(data: [u8], key: str) -> str {
+    try { std.json.Cursor.new(data).field(key)?.as_str()? } catch { std.json.Bad { .. } => "" }
+}
+
+fn raw(data: [u8], key: str, fallback: str) -> str {
+    try { text(std.json.Cursor.new(data).field(key)?.raw()?) } catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+fn first(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+fn finish(mut s: Server, mut u: Upload) -> http.Response {
+    let bucket = std.json.encode(u.bucket)
+    let name = std.json.encode(u.name)
+    let mime = std.json.encode(u.mime)
+    let size = u.bytes.len()
+    let digest = std.bytes.Bytes.new()
+    digest.push_u32_be(std.hash.crc32c(u.bytes.view_of()))
+    let crc = std.enc.base64_str(digest.view_of(), .Standard)
+    let key = "${u.bucket}/${u.name}"
+    let generation = 1u64
+    let created = "${s.wall_ms}"
+    if s.objects.get_view(key) is .Some(previous) {
+        let old: Option<u64> = try std.num.parse_u64(field(previous.info, "generation"))
+        generation = (old ?? 0) + 1
+        created = field(previous.info, "timeCreated")
+    }
+    let id = std.json.encode("$key/$generation")
+    let info = "{\"id\":$id,\"timeCreated\":\"$created\",\"updated\":\"${s.wall_ms}\",\"crc32c\":\"$crc\",\"kind\":\"storage#object\",\"bucket\":$bucket,\"name\":$name,\"contentType\":$mime,\"size\":\"$size\",\"generation\":\"$generation\",\"metageneration\":\"1\",\"metadata\":${u.custom}}"
+    let bytes = std.mem.replace(mut u.bytes, std.bytes.Bytes.new())
+    s.objects.insert(move key, Object { info: info.clone(), data: std.bytes.Bytes.into_vec(move bytes) })
+    queue_event(mut s, "storage", u.bucket, info)
+    u.done = true
+    json(200, move info)
+}
+
+fn chunk(mut s: Server, id: str, cmd: str, offset: str, data: [u8]) -> http.Response {
+    let .Some(u) = s.sessions.remove(id) else { return error(404) }
+    let reply = json(200, "{}")
+    if cmd != "query" && cmd != "" && cmd != "upload" && cmd != "finalize" && cmd != "upload, finalize" && cmd != "upload,finalize" {
+        reply = error(400)
+    } else if cmd != "query" {
+        let next = u.received + data.len
+        let finalizing = cmd.contains("finalize") || cmd == ""
+        let valid = if u.expected == "" { true } else {
+            let parsed: Option<u64> = try std.num.parse_u64(u.expected)
+            let .Some(n) = parsed else { return error(400) }
+            next <= n && (!finalizing || next == n)
+        }
+        if u.done || (offset != "" && offset != "${u.received}") || !valid {
+            reply = error(400)
+        } else {
+            u.bytes.push_bytes(data)
+            u.received = next
+            if finalizing { reply = finish(mut s, mut u) }
+        }
+    }
+    let status = if u.done { "final" } else { "active" }
+    reply.headers = "X-Goog-Upload-Status: $status\r\nX-Goog-Upload-Size-Received: ${u.received}\r\n"
+    s.sessions.insert(id.clone(), move u)
+    reply
+}
+
+fn listing(mut s: Server, bucket: str, prefix: str, reset: bool, query: str = "") -> http.Response {
+    let limit: Option<u64> = try std.num.parse_u64(first(param(query, "maxResults"), "1000"))
+    let .Some(maximum) = limit else { return error(400) }
+    let keys: Vec<str> = []
+    for key in s.objects.keys_view() {
+        if key.starts_with("$bucket/$prefix") { keys.push(key.clone()) }
+    }
+    keys.sort()
+    let items: Vec<str> = []
+    for key in keys {
+        if !reset && items.len() >= maximum { break }
+        if reset { let _ = s.objects.remove(key) }
+        else if s.objects.get_view(key) is .Some(obj) { items.push(obj.info.clone()) }
+    }
+    if reset { return json(200, "{}") }
+    json(200, "{\"kind\":\"storage#objects\",\"items\":[${std.text.join(items, ",")}],\"prefixes\":[]}")
+}
+
+fn storage(mut s: Server, head: http.RequestHead, rx: [u8], path: str, query: str, data: [u8]) -> http.Response {
+    let cmd = header(rx, head, "x-goog-upload-command")
+    if path.starts_with("/sessions/") && (head.method is .Post || head.method is .Put) {
+        let id = path[10..].clone()
+        if head.method is .Put {
+            let .Some(u) = s.sessions.remove(id) else { return error(404) }
+            if data.len == 0 && header(rx, head, "content-range").starts_with("bytes */") {
+                s.sessions.insert(id, move u)
+                return http.Response.text(308, "")
+            }
+            u.mime = first(header(rx, head, "content-type"), u.mime)
+            u.bytes.push_bytes(data)
+            return finish(mut s, mut u)
+        }
+        let offset = header(rx, head, "x-goog-upload-offset")
+        if cmd == "" || (cmd != "query" && offset == "") { return error(400) }
+        return chunk(mut s, id, cmd, offset, if cmd == "finalize" { data[..0] } else { data })
+    }
+    let p = path.split("/")
+    if p.len() == 9 && path.starts_with("/emulator/v1/projects/") && p[5] == "storage" && p[6] == "buckets" && p[8] == "objects" {
+        let bucket = decode(p[7])
+        let project = if bucket.ends_with(".appspot.com") { bucket[..bucket.len()-12].clone() }
+            else if bucket.ends_with(".firebasestorage.app") { bucket[..bucket.len()-20].clone() }
+            else { "demo-firelite" }
+        if project != p[4] { return json(200, "{\"items\":[]}") }
+        if head.method is .Delete || head.method is .Get { return listing(mut s, bucket, if head.method is .Delete { "" } else { param(query, "prefix") }, head.method is .Delete, query) }
+    }
+    let base = if path.starts_with("/b/") { 2u64 }
+        else if path.starts_with("/v0/b/") { 3u64 }
+        else if path.starts_with("/storage/v1/b/") { 4u64 }
+        else if path.starts_with("/upload/storage/v1/b/") { 5u64 }
+        else if path.starts_with("/download/storage/v1/b/") { 5u64 }
+        else { return error(404) }
+    if p.len() < base+2 || p[base+1] != "o" { return error(404) }
+    let bucket = decode(p[base])
+    if p.len() > base+2 {
+        let key = "$bucket/${decode(std.text.join(p.slice(base+2, p.len()), "/"))}"
+        if head.method is .Delete {
+            if s.objects.remove(key).is_none() { return error(404) }
+            return json(200, "{}")
+        }
+        if !(head.method is .Get) { return error(405) }
+        let .Some(obj) = s.objects.get_view(key) else { return error(404) }
+        if param(query, "alt") == "media" || path.starts_with("/download/") {
+            let reply = http.Response.bytes(200, obj.data.clone())
+            let mime = field(obj.info, "contentType")
+            if !mime.contains("\r") && !mime.contains("\n") { reply.content_type = mime }
+            return reply
+        }
+        return json(200, obj.info.clone())
+    }
+    if head.method is .Get { return listing(mut s, bucket, param(query, "prefix"), false, query) }
+    if !(head.method is .Post) { return error(405) }
+    let start = cmd == "start" || param(query, "uploadType") == "resumable"
+    let mime = header(rx, head, "content-type")
+    let meta = if start { text(data) } else { "" }
+    let lo = 0u64
+    let hi = data.len
+    if mime.starts_with("multipart/") {
+        let line = std.bytes.find(data, 0, hi, b"\r\n")
+        if line == hi || line < 3 { return error(400) }
+        let boundary = "\r\n${text(data[..line])}"
+        let a = std.bytes.find(data, line, hi, b"\r\n\r\n")
+        if a == hi { return error(400) }
+        let b = std.bytes.find(data, a+4, hi, boundary)
+        if b == hi { return error(400) }
+        meta = text(data[a+4..b])
+        let c = std.bytes.find(data, b, hi, b"\r\n\r\n")
+        if c == hi { return error(400) }
+        lo = c+4
+        hi = std.bytes.find(data, lo, hi, "$boundary--")
+        if hi == data.len { return error(400) }
+    }
+    let name = first(param(query, "name"), field(meta, "name"))
+    if name == "" { return error(400) }
+    let fallback = if start { first(header(rx, head, "x-goog-upload-header-content-type"), header(rx, head, "x-upload-content-type")) } else { mime }
+    let u = Upload { bucket, name, mime: first(field(meta, "contentType"), first(fallback, "application/octet-stream")), custom: raw(meta, "metadata", "{}"), expected: header(rx, head, "x-goog-upload-header-content-length") }
+    if start {
+        let expected: Option<u64> = try std.num.parse_u64(u.expected)
+        if u.expected != "" && expected.is_none() { return error(400) }
+        s.serial += 1
+        let url = "http://127.0.0.1:${s.port}/sessions/${s.serial}?uploadType=resumable"
+        s.sessions.insert("${s.serial}", move u)
+        let reply = json(200, "{}")
+        reply.headers = "Location: $url\r\nX-Goog-Upload-URL: $url\r\nX-Goog-Upload-Status: active\r\n"
+        return reply
+    }
+    u.bytes.push_bytes(data[lo..hi])
+    finish(mut s, mut u)
+}

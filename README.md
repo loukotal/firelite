@@ -5,6 +5,8 @@ Firelite is an experimental local emulator system for a small, tested subset of 
 > [!WARNING]
 > Firelite is alpha software. It is not an official Firebase, Google, or Firebase Emulator Suite project, and it is not affiliated with or endorsed by Firebase or Google. It implements only selected local emulator behaviors and must not be used as a production Firebase replacement.
 
+An alternative [Blood implementation and comparison runner](bloodport/README.md) lives in `bloodport/`. The Cargo commands below build the Rust implementation.
+
 ## Why Firelite?
 
 - **One backend:** Auth, Storage, Pub/Sub, and Cloud Tasks share a Rust process. Only Functions need a Node worker; no JVM is required.

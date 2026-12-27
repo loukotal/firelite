@@ -1,0 +1,229 @@
+namespace bloodport
+
+// Unary Pub/Sub protobuf wire codec. Slices borrow the incoming request body.
+@derive(Copy)
+struct BadProto {}
+
+@derive(Copy)
+struct ProtoField { tag: u64, number: u64, bytes: [u8] }
+
+fn varint(data: [u8], mut at: u64) -> u64 fails { BadProto } {
+    let value = 0u64
+    for i in 0..10 {
+        if at >= data.len() { fail BadProto {} }
+        let b = data[at].to_u64()
+        at += 1
+        if i == 9 && b > 1 { fail BadProto {} }
+        value |= (b & 127) << (7 * i)
+        if b < 128 { return value }
+    }
+    fail BadProto {}
+}
+
+fn proto_next(data: [u8], mut at: u64) -> ProtoField fails { BadProto } {
+    let tag = varint(data, mut at)?
+    if tag < 8 || tag > 4294967295 { fail BadProto {} }
+    let wire = tag & 7
+    let n = 0u64
+    let size = 0u64
+    if wire == 0 { n = varint(data, mut at)? }
+    else if wire == 2 { size = varint(data, mut at)? }
+    else if wire == 1 { size = 8 }
+    else if wire == 5 { size = 4 }
+    else { fail BadProto {} }
+    if size > data.len() - at { fail BadProto {} }
+    at += size
+    ProtoField { tag, number: n, bytes: data[at-size..at] }
+}
+
+fn proto_entry(data: [u8]) -> str fails { BadProto } {
+    let key = ""
+    let value = ""
+    let at = 0u64
+    while at < data.len() {
+        let f = proto_next(data, mut at)?
+        if f.tag == 10 { key = text(f.bytes) }
+        if f.tag == 18 { value = text(f.bytes) }
+    }
+    "${std.json.encode(key)}:${std.json.encode(value)}"
+}
+
+fn proto_message(data: [u8]) -> str fails { BadProto } {
+    let payload = ""
+    let ordering = ""
+    let attrs: Vec<str> = []
+    let at = 0u64
+    while at < data.len() {
+        let f = proto_next(data, mut at)?
+        if f.tag == 10 { payload = std.enc.base64_str(f.bytes, .Standard) }
+        if f.tag == 18 { attrs.push(proto_entry(f.bytes)?) }
+        if f.tag == 42 { ordering = text(f.bytes) }
+    }
+    "{\"data\":\"$payload\",\"orderingKey\":${std.json.encode(ordering)},\"attributes\":{${std.text.join(attrs, ",")}}}"
+}
+
+fn proto_int(mut out: std.bytes.Bytes, value: u64) {
+    let n = value
+    while n >= 128 {
+        out.push_byte(((n & 127) | 128).to_u8())
+        n = n >> 7
+    }
+    out.push_byte(n.to_u8())
+}
+
+fn proto_bytes(mut out: std.bytes.Bytes, number: u8, value: [u8]) {
+    out.push_byte(number * 8 + 2)
+    proto_int(mut out, value.len())
+    out.push_bytes(value)
+}
+
+fn proto_map(mut out: std.bytes.Bytes, number: u8, data: [u8], key: str) fails { std.json.Bad } {
+    let values = std.json.decode<Map<str, str>>(raw(data, key, "{}"))?
+    for k in values.keys_view() {
+        let item = std.bytes.Bytes.new()
+        proto_bytes(mut item, 1, k)
+        proto_bytes(mut item, 2, values.lookup(k) ?? "")
+        proto_bytes(mut out, number, item.view_of())
+    }
+}
+
+fn proto_received(data: [u8]) -> std.bytes.Bytes fails { std.json.Bad } {
+    let item = std.bytes.Bytes.new()
+    proto_bytes(mut item, 1, field(data, "ackId"))
+    let msg = std.json.Cursor.new(data).field("message")?.raw()?
+    let value = std.bytes.Bytes.new()
+    if (try std.enc.base64_decode_vec(field(msg, "data"), .Standard)) is .Ok(bytes) {
+        proto_bytes(mut value, 1, bytes)
+    }
+    proto_map(mut value, 2, msg, "attributes")?
+    proto_bytes(mut value, 3, field(msg, "messageId"))
+    if (try std.time.parse_rfc3339(field(msg, "publishTime"))) is .Ok(t) {
+        let timestamp = std.bytes.Bytes.new()
+        timestamp.push_byte(8)
+        proto_int(mut timestamp, (t.ns / 1_000_000_000).to_u64())
+        proto_bytes(mut value, 4, timestamp.view_of())
+    }
+    proto_bytes(mut value, 5, field(msg, "orderingKey"))
+    proto_bytes(mut item, 2, value.view_of())
+    item
+}
+
+fn grpc_reply(code: u8, payload: [u8]) -> http.Response {
+    let frame = std.bytes.Bytes.new()
+    if code == 0 {
+        frame.push_byte(0)
+        frame.push_u32_be(payload.len().to_u32())
+        frame.push_bytes(payload)
+    }
+    let reply = http.Response.bytes(200, std.bytes.Bytes.into_vec(move frame))
+    reply.content_type = "application/grpc"
+    reply.headers = "grpc-status: $code\r\n"
+    reply
+}
+
+fn proto_resource(data: [u8], sub: bool) -> std.bytes.Bytes fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    proto_bytes(mut out, 1, field(data, "name"))
+    if sub {
+        proto_bytes(mut out, 2, field(data, "topic"))
+        out.push_byte(40)
+        proto_int(mut out, std.json.Cursor.new(data).u64_or("ackDeadlineSeconds", 10)?)
+        proto_map(mut out, 9, data, "labels")?
+    } else { proto_map(mut out, 2, data, "labels")? }
+    out
+}
+
+fn proto_result(method: str, kind: str, data: [u8]) -> http.Response fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    let root = std.json.Cursor.new(data)
+    if method == "Publish" {
+        for id in root.field("messageIds")?.decode<Vec<str>>()? { proto_bytes(mut out, 1, id) }
+    } else if method == "Pull" || method.starts_with("List") {
+        let items = root.field(if method == "Pull" { "receivedMessages" } else { kind.clone() })?
+        while true {
+            let .Some(item) = items.next_elem()? else { break }
+            let value = if method == "Pull" { proto_received(item.raw()?)? }
+                else { proto_resource(item.raw()?, kind == "subscriptions")? }
+            proto_bytes(mut out, 1, value.view_of())
+        }
+    } else if method.starts_with("Get") || method.starts_with("Create") {
+        out = proto_resource(data, kind == "subscriptions")?
+    }
+    grpc_reply(0, out.view_of())
+}
+
+fn valid_pubsub_name(name: str, kind: str) -> bool {
+    let parts = name.split("/")
+    parts.len() == 4 && parts[0] == "projects" && !parts[1].is_empty() && parts[2] == kind && !parts[3].is_empty() && !name.contains(":")
+}
+
+fn unary_pubsub(mut s: Server, path: str, data: [u8]) -> http.Response fails { BadProto, std.json.Bad } {
+    let parts = path.split("/")
+    if parts.len() != 3 { return grpc_reply(12, "") }
+    let method = parts[2]
+    let kind = if parts[1] == "google.pubsub.v1.Publisher" {
+        if method != "CreateTopic" && method != "GetTopic" && method != "DeleteTopic" && method != "ListTopics" && method != "Publish" { return grpc_reply(12, "") }
+        "topics"
+    } else if parts[1] == "google.pubsub.v1.Subscriber" {
+        if method != "CreateSubscription" && method != "GetSubscription" && method != "DeleteSubscription" && method != "ListSubscriptions" && method != "Pull" && method != "Acknowledge" { return grpc_reply(12, "") }
+        "subscriptions"
+    } else { return grpc_reply(12, "") }
+    let name = ""
+    let topic = ""
+    let limit = 1u64
+    let deadline = 10u64
+    let labels: Vec<str> = []
+    let items: Vec<str> = []
+    let at = 0u64
+    while at < data.len() {
+        let f = proto_next(data, mut at)?
+        if f.tag == 10 { name = text(f.bytes) }
+        if f.tag == 18 {
+            if method == "Publish" { items.push(proto_message(f.bytes)?) }
+            if method == "Acknowledge" { items.push(std.json.encode(text(f.bytes))) }
+            if method == "CreateTopic" { labels.push(proto_entry(f.bytes)?) }
+            if method == "CreateSubscription" { topic = text(f.bytes) }
+        }
+        if f.tag == 74 && method == "CreateSubscription" { labels.push(proto_entry(f.bytes)?) }
+        if f.tag == 40 && f.number != 0 { deadline = f.number }
+        if f.tag == 24 { limit = f.number }
+    }
+    if method.starts_with("List") {
+        let project = name.split("/")
+        if project.len() != 2 || project[0] != "projects" || project[1].is_empty() { fail BadProto {} }
+        name.push("/$kind")
+    } else if !valid_pubsub_name(name, kind) { fail BadProto {} }
+
+    // Emulator gRPC clients may publish or subscribe before creating the topic.
+    if method == "Publish" { topic = name.clone() }
+    if method == "Publish" || method == "CreateSubscription" {
+        let project = name.split("/")[1].clone()
+        if !topic.starts_with("projects/") { topic = "projects/$project/topics/$topic" }
+        if !valid_pubsub_name(topic, "topics") || !topic.starts_with("projects/$project/") { fail BadProto {} }
+        if !s.resources.contains(topic) { let _ = pubsub_rest(mut s, .Put, "/v1/$topic", "{}") }
+    }
+    let route = "/v1/$name"
+    let response = if method.starts_with("Create") {
+        let body = "{\"topic\":${std.json.encode(topic)},\"ackDeadlineSeconds\":$deadline,\"labels\":{${std.text.join(labels, ",")}}}"
+        pubsub_rest(mut s, .Put, route, body)
+    } else if method.starts_with("Delete") { pubsub_rest(mut s, .Delete, route, "") }
+    else if method == "Publish" { pubsub_rest(mut s, .Post, "$route:publish", "{\"messages\":[${std.text.join(items, ",")}]}") }
+    else if method == "Pull" { pubsub_rest(mut s, .Post, "$route:pull", "{\"maxMessages\":$limit}") }
+    else if method == "Acknowledge" { pubsub_rest(mut s, .Post, "$route:acknowledge", "{\"ackIds\":[${std.text.join(items, ",")}]}") }
+    else { pubsub_rest(mut s, .Get, route, "") }
+    if response.status == 404 { return grpc_reply(5, "") }
+    if response.status != 200 { return grpc_reply(3, "") }
+    let .Text(body) = response.body else { return grpc_reply(13, "") }
+    proto_result(method, kind, body)?
+}
+
+fn pubsub_rpc(mut s: Server, path: str, data: [u8]) -> http.Response {
+    if data.len() < 5 || data[0] != 0 { return grpc_reply(3, "") }
+    let size = 0u64
+    for i in 1..5 { size = size * 256 + data[i].to_u64() }
+    if size != data.len() - 5 { return grpc_reply(3, "") }
+    try { unary_pubsub(mut s, path, data[5..])? } catch {
+        BadProto { .. } => grpc_reply(3, ""),
+        std.json.Bad { .. } => grpc_reply(3, ""),
+    }
+}

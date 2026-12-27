@@ -1,0 +1,110 @@
+namespace bloodport
+
+struct PhoneCode {
+    uid: str, phone: str, pending: str, factor: str, kind: str, code: str,
+}
+
+fn valid_phone(phone: str) -> bool {
+    if !phone.starts_with("+") || phone.len() < 2 || phone.len() > 16 { return false }
+    let bytes = std.bytes.of_str(phone)
+    for digit in bytes[1..] { if digit < 48 || digit > 57 { return false } }
+    true
+}
+
+fn normalize_factors(mut s: Server, factors: str) -> str fails { std.json.Bad } {
+    let list: Vec<str> = []
+    let items = std.json.Cursor.new(factors)
+    while true {
+        let .Some(item) = items.next_elem()? else { break }
+        let bytes = item.raw()?
+        let phone = field(bytes, "phoneInfo")
+        let id = field(bytes, "mfaEnrollmentId")
+        if id == "" {
+            s.serial += 1
+            id = "firelite-factor-${s.serial}"
+        }
+        list.push("{\"mfaEnrollmentId\":${std.json.encode(id)}${attr("phoneInfo", phone)}${attr("unobfuscatedPhoneInfo", phone)}${attr("displayName", field(bytes, "displayName"))}${attr("enrolledAt", field(bytes, "enrolledAt"))}}")
+    }
+    "[${std.text.join(list, ",")}]"
+}
+
+fn phone_codes(s: Server, current: bool) -> http.Response {
+    let list: Vec<str> = []
+    if current {
+        for key in s.auth_state.codes.keys_view() {
+            if s.auth_state.codes.get_view(key) is .Some(c) {
+                list.push("{\"sessionInfo\":\"$key\",\"code\":\"${c.code}\"${attr("phoneNumber", c.phone)}}")
+            }
+        }
+    }
+    json(200, "{\"verificationCodes\":[${std.text.join(list, ",")}]}")
+}
+
+fn factor_phone(factors: str, id: str) -> str fails { std.json.Bad } {
+    let items = std.json.Cursor.new(factors)
+    while true {
+        let .Some(item) = items.next_elem()? else { break }
+        let bytes = item.raw()?
+        if field(bytes, "mfaEnrollmentId") == id { return field(bytes, "phoneInfo") }
+    }
+    ""
+}
+
+fn phone_request(mut s: Server, path: str, token_uid: str, data: [u8]) -> http.Response {
+    let enroll = path.contains("/mfaEnrollment:")
+    let challenge = path.contains("/mfaSignIn:")
+    let kind = if enroll { "enroll" } else if challenge { "challenge" } else { "phone" }
+    let pending = field(data, "mfaPendingCredential")
+    let uid = if challenge { s.auth_state.pending.lookup(pending) ?? "" } else { token_uid.clone() }
+    if enroll || challenge {
+        let .Some(u) = s.users.get_view(uid) else { return auth_error("INVALID_MFA_PENDING_CREDENTIAL") }
+        if u.disabled { return auth_error("USER_DISABLED") }
+    }
+    if path.ends_with(":start") || path.ends_with(":sendVerificationCode") {
+        let factor = field(data, "mfaEnrollmentId")
+        let phone = field(data, "phoneNumber")
+        if enroll { phone = field(raw(data, "phoneEnrollmentInfo", "{}"), "phoneNumber") }
+        if challenge {
+            let .Some(u) = s.users.get_view(uid) else { return auth_error("USER_NOT_FOUND") }
+            let .Ok(number) = try factor_phone(u.factors, factor) else { return auth_error("MFA_ENROLLMENT_NOT_FOUND") }
+            phone = number.clone()
+        }
+        if !valid_phone(phone) { return auth_error("INVALID_PHONE_NUMBER") }
+        s.serial += 1
+        let key = "firelite-session-${s.serial}"
+        let code = "${100000 + s.serial % 900000}"
+        s.auth_state.codes.insert(key.clone(), PhoneCode { uid, phone, pending, factor, kind, code })
+        let info = "{\"sessionInfo\":\"$key\"}"
+        if enroll { return json(200, "{\"phoneSessionInfo\":$info}") }
+        if challenge { return json(200, "{\"phoneResponseInfo\":$info}") }
+        return json(200, move info)
+    }
+    if !path.ends_with(":finalize") && !path.ends_with(":signInWithPhoneNumber") { return error(404) }
+    let info = if enroll || challenge { raw(data, "phoneVerificationInfo", "{}") } else { text(data) }
+    let key = field(info, "sessionInfo")
+    let .Some(c) = s.auth_state.codes.lookup(key) else { return auth_error("INVALID_SESSION_INFO") }
+    if c.kind != kind || (kind != "phone" && c.uid != uid) || c.pending != pending { return auth_error("INVALID_SESSION_INFO") }
+    if field(info, "code") != c.code { return auth_error("INVALID_CODE") }
+    let _ = s.auth_state.codes.shift_remove(key)
+    if challenge {
+        let _ = s.auth_state.pending.remove(pending)
+        let session = AuthSession { provider: "password", factor: c.factor.clone(), time: s.now }
+        return issue(mut s, uid, session, false, "")
+    }
+    if enroll {
+        let .Some(u) = s.users.lookup(uid) else { return auth_error("USER_NOT_FOUND") }
+        let factor = "{\"mfaEnrollmentId\":\"factor-$key\"${attr("phoneInfo", c.phone)}${attr("displayName", field(data, "displayName"))}}"
+        u.factors = if u.factors == "[]" { "[$factor]" } else { "${u.factors[0..u.factors.len()-1]},$factor]" }
+        s.users.insert(uid.clone(), move u)
+        return sign_in(mut s, uid, "password", "")
+    }
+    let owner = find_user(s, "phoneNumber", c.phone)
+    if uid != "" && owner != "" && uid != owner { return auth_error("PHONE_NUMBER_EXISTS") }
+    if uid == "" { uid = owner.clone() }
+    let fresh = uid == ""
+    if fresh { uid = next_uid(mut s) }
+    let u = s.users.lookup(uid) ?? User { uid: uid.clone() }
+    u.phone = c.phone.clone()
+    s.users.insert(uid.clone(), move u)
+    sign_in(mut s, uid, "phone", ",\"isNewUser\":$fresh")
+}

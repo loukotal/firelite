@@ -1,0 +1,130 @@
+namespace bloodport
+
+// A handler may itself call Auth, Storage, Pub/Sub, or Tasks. Never block the
+// shared inbound loop waiting for the handler's HTTP response.
+struct Delivery {
+    fd: i32, job: Dispatch, connecting: bool,
+    sent: u64 = 0, reply: std.bytes.Bytes = std.bytes.Bytes.new(), deadline: u64,
+}
+
+fn Network.enqueue(mut net: Network, move job: Dispatch, now: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), job.port)
+    let started = std.sys.Net.connect_start(address)?
+    let connecting = false
+    let socket = match move started {
+        .Connected { fd } => move fd,
+        .InProgress { fd } => { connecting = true; move fd },
+    }
+    errdefer { let _ = try std.sys.Net.close(move socket) }
+    net.serial += 1
+    let token = std.sys.Token { raw: net.serial }
+    std.sys.Poll.register_fd(mut net.poll, socket.borrow(), token, std.sys.Interest.of(.Writable))?
+    net.deliveries.insert(net.serial, Delivery {
+        fd: std.os.into_raw(move socket), job: move job, connecting, deadline: now + 30_000,
+    })
+}
+
+fn Network.send_jobs(mut net: Network, move jobs: Vec<Dispatch>, client: u64 = 0)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now() / 1_000_000
+    for job in move jobs {
+        job.client = client
+        let start = job.start
+        let end = job.end
+        let name = job.name.clone()
+        if net.deliveries.len() >= 512 || (try net.enqueue(move job, now)).is_err() {
+            net.complete(client, start, end, false)
+            std.sys.Stdio.eprintln("Could not start delivery: $name")
+        }
+    }
+}
+
+// Hold the HTTP batch until all task requests have completed. A failed
+// dispatch replaces only its own response, even for pipelined requests.
+fn Network.complete(mut net: Network, key: u64, start: u64, end: u64, ok: bool)
+    needs { std.sys.Net, std.sys.Poll } {
+    if key == 0 { return }
+    let .Some(c) = net.clients.remove(key) else { return }
+    if !ok { c.failed.insert(start, end) }
+    c.pending -= 1
+    if c.pending == 0 {
+        if c.failed.len() > 0 {
+            let offsets: Vec<u64> = []
+            for at in c.failed.keys_view() { offsets.push(at) }
+            offsets.sort()
+            let old = std.mem.replace(mut c.conn.tx, std.bytes.Bytes.new())
+            let pos = 0u64
+            for at in offsets {
+                c.conn.tx.push_bytes(old.view_of()[pos..at])
+                c.conn.tx.push_str("HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\n")
+                let body = "{\"error\":{\"code\":502,\"message\":\"TASK_DISPATCH_FAILED\",\"status\":\"Bad Gateway\"}}"
+                c.conn.tx.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
+                pos = c.failed.lookup(at) ?? at
+            }
+            c.conn.tx.push_bytes(old.view_of()[pos..])
+            c.failed.clear()
+        }
+        c.writing = true
+        let token = std.sys.Token { raw: key }
+        if (try std.sys.Poll.register(mut net.poll, c.fd, token, std.sys.Interest.of(.Writable))).is_err() {
+            net.drop_fd(c.fd)
+            return
+        }
+    }
+    net.clients.insert(key, move c)
+}
+
+// Returns true when the peer has accepted this request, false for partial I/O.
+fn deliver(mut poll: std.sys.Poller, event: std.sys.PollEvent, mut d: Delivery) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(d.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    if d.connecting {
+        std.sys.Net.connect_finish(fd)?
+        d.connecting = false
+    }
+    if event.error { fail std.sys.IoError { kind: .BrokenPipe, path: d.job.name.clone() } }
+    if d.sent < d.job.wire.len() {
+        d.sent += std.sys.Net.send_from(fd, d.job.wire, d.sent)?
+        if d.sent == d.job.wire.len() {
+            std.sys.Poll.modify(mut poll, d.fd, event.token, std.sys.Interest.of(.Readable))?
+        }
+        return false
+    }
+    if std.sys.Net.recv_upto(fd, mut d.reply, 4096)? == 0 {
+        fail std.sys.IoError { kind: .UnexpectedEof, path: d.job.name.clone() }
+    }
+    if d.reply.len() < 12 { return false }
+    if d.reply.view_of()[9] != 50 { fail std.sys.IoError { kind: .Invalid, path: d.job.name.clone() } }
+    true
+}
+
+fn Network.progress(mut net: Network, event: std.sys.PollEvent)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let .Some(d) = net.deliveries.remove(event.token.raw) else { return }
+    match (try deliver(mut net.poll, event, mut d)) {
+        .Ok(false) => { net.deliveries.insert(event.token.raw, move d); return },
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { net.deliveries.insert(event.token.raw, move d); return },
+        .Err(_) => {
+            net.complete(d.job.client, d.job.start, d.job.end, false)
+            std.sys.Stdio.eprintln("Delivery failed: ${d.job.name}")
+        },
+        .Ok(true) => net.complete(d.job.client, d.job.start, d.job.end, true),
+    }
+    net.drop_fd(d.fd)
+}
+
+fn Network.expire_jobs(mut net: Network, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let stale: Vec<u64> = []
+    for key in net.deliveries.keys_view() {
+        if net.deliveries.get_view(key) is .Some(d) { if now >= d.deadline { stale.push(key) } }
+    }
+    for key in stale {
+        if net.deliveries.remove(key) is .Some(d) {
+            net.complete(d.job.client, d.job.start, d.job.end, false)
+            std.sys.Stdio.eprintln("Delivery timed out: ${d.job.name}")
+            net.drop_fd(d.fd)
+        }
+    }
+}

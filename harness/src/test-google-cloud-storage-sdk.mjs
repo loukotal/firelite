@@ -1,23 +1,15 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawnDaemon } from "./spawn-daemon.mjs";
 import net from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Storage } from "@google-cloud/storage";
 
-const repoRoot = new URL("../../", import.meta.url);
 const port = await getFreePort();
 const baseUrl = `http://127.0.0.1:${port}`;
 const previousStorageEmulatorHost = process.env.STORAGE_EMULATOR_HOST;
 process.env.STORAGE_EMULATOR_HOST = baseUrl;
 
-const daemon = spawn(
-  "cargo",
-  ["run", "-p", "firelite", "--", "daemon", "--host", "127.0.0.1", "--port", String(port)],
-  {
-    cwd: repoRoot,
-    stdio: ["ignore", "pipe", "pipe"]
-  }
-);
+const daemon = spawnDaemon(port);
 
 let output = "";
 daemon.stdout.on("data", (chunk) => {

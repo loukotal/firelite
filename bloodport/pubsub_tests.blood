@@ -1,0 +1,43 @@
+namespace bloodport
+
+test "gRPC rejects truncated frames, oversized varints and invalid field lengths" {
+    let s = Server { port: 9099 }
+    let path = "/google.pubsub.v1.Publisher/Publish"
+    let frame = std.bytes.Bytes.new()
+    frame.push_byte(0)
+    frame.push_u32_be(11)
+    frame.push_byte(10)
+    assert pubsub(mut s, .Post, path, frame.view_of()).headers.contains("grpc-status: 3")
+    for i in 0..10 { frame.push_byte(255) }
+    assert pubsub(mut s, .Post, path, frame.view_of()).headers.contains("grpc-status: 3")
+    frame.clear()
+    frame.push_byte(0)
+    frame.push_u32_be(2)
+    frame.push_byte(10)
+    frame.push_byte(100)
+    assert pubsub(mut s, .Post, path, frame.view_of()).headers.contains("grpc-status: 3")
+}
+
+test "Pub/Sub ack removes outstanding deliveries and reset is project scoped" {
+    let s = Server { port: 9099, now: 1700000000 }
+    let topic = "/v1/projects/demo/topics/news"
+    let sub = "projects/demo/subscriptions/test"
+    let snapshot = "/emulator/v1/projects/demo/pubsub"
+    assert pubsub(mut s, .Put, topic, "{}").status == 200
+    assert pubsub(mut s, .Put, "/v1/$sub", "{\"topic\":\"news\"}").status == 200
+    assert pubsub(mut s, .Post, "$topic:publish", "{\"messages\":[{\"data\":\"YQ==\"},{\"data\":\"Yg==\"}]}").status == 200
+    let pull = pubsub(mut s, .Post, "/v1/$sub:pull", "{\"maxMessages\":1}")
+    let body = text(pull.body.as_bytes())
+    assert body.contains("2023-11-14T22:13:20")
+    assert body.contains("YQ==") && !body.contains("Yg==")
+    let items = std.json.Cursor.new(body).field("receivedMessages")?
+    let .Some(item) = items.next_elem()? else { assert false; return }
+    let ack = item.field("ackId")?.as_str()?
+    assert pubsub(mut s, .Post, "/v1/$sub:acknowledge", "{\"ackIds\":[\"$ack\"]}").status == 200
+    if s.queues.get_view(sub) is .Some(q) { assert q.outstanding.len() == 0 && q.pending.len() == 1 }
+    assert pubsub(mut s, .Delete, "/emulator/v1/projects/other/pubsub", "").status == 200
+    assert text(pubsub(mut s, .Get, snapshot, "").body.as_bytes()).contains(sub)
+    assert pubsub(mut s, .Delete, snapshot, "").status == 200
+    assert pubsub(mut s, .Get, topic, "").status == 404
+    assert !s.queues.contains(sub)
+}

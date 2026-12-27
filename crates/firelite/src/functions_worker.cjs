@@ -12,6 +12,9 @@ const writeUserStdout = process.stderr.write.bind(process.stderr);
 
 process.stdout.write = writeUserStdout;
 
+// A supervisor using Node IPC may be killed before its shutdown handler runs.
+if (process.connected) process.once("disconnect", () => process.exit(0));
+
 if (!sourceDir) {
   fail("missing functions source directory");
 }
@@ -130,7 +133,7 @@ async function invokeHandler(req, res, handler, descriptor) {
     return;
   }
 
-  if (descriptor.trigger.taskQueue) {
+  if (descriptor.trigger.taskQueue || descriptor.trigger.callable) {
     installHttpCompatibilityHelpers(req, res);
     req.body = await readJsonBody(req);
   } else {

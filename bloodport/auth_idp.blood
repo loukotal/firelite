@@ -1,0 +1,67 @@
+namespace bloodport
+
+fn jwt_body(token: str) -> str {
+    let parts = token.split(".")
+    if parts.len() != 3 { return "" }
+    let .Ok(payload) = try std.enc.base64_decode_vec(parts[1], .UrlNoPad) else { return "" }
+    text(payload)
+}
+
+fn idp_sign_in(mut s: Server, link: str, data: [u8]) -> http.Response {
+    let uri = field(data, "requestUri").split("#")
+    let fragment = uri.get_cloned(1) ?? ""
+    let query = uri[0].split("?").get_cloned(1) ?? ""
+    // param() returns the first matching key. Fragment overrides body overrides query.
+    let body = "$fragment&${field(data, "postBody")}&$query"
+    let provider = first(param(body, "providerId"), param(body, "provider_id"))
+    if provider == "" { return auth_error("INVALID_CREDENTIAL_OR_PROVIDER_ID") }
+    let token = first(param(body, "id_token"), param(body, "access_token"))
+    let claims = if token.starts_with("{") { token.clone() } else { jwt_body(token) }
+    let sub = first(field(claims, "sub"), param(body, "rawId"))
+    if sub == "" { return auth_error("INVALID_IDP_RESPONSE") }
+    let email = std.text.lower(first(field(claims, "email"), param(body, "email")))
+    let verified = raw(claims, "email_verified", "false") == "true"
+    let existing = find_user(s, provider, sub)
+    let by_email = find_user(s, "email", email)
+    let info = attr("providerId", provider)
+    info.push(attr("oauthIdToken", token))
+    if link != "" && existing != "" && link != existing {
+        if raw(data, "returnIdpCredential", "") == "true" {
+            return json(200, "{\"errorMessage\":\"FEDERATED_USER_ID_ALREADY_LINKED\"$info}")
+        }
+        return auth_error("FEDERATED_USER_ID_ALREADY_LINKED")
+    }
+    let uid = first(link, existing)
+    if uid == "" && by_email != "" {
+        if !verified || provider != "google.com" { return json(200, "{\"needConfirmation\":true${attr("localId", by_email)}$info}") }
+        uid = by_email.clone()
+    }
+    if uid != "" && by_email != "" && by_email != uid { return auth_error("EMAIL_EXISTS") }
+    let fresh = uid == ""
+    if fresh { uid = next_uid(mut s) }
+    let u = s.users.lookup(uid) ?? User { uid: uid.clone() }
+    if u.disabled { return auth_error("USER_DISABLED") }
+    if existing == "" && link == "" && !u.verified && u.password != "" {
+        u.password = ""
+        revoke(mut s, uid)
+    }
+    if u.email == "" { u.email = email.clone() }
+    if u.email == email && verified { u.verified = true }
+    u.name = first(field(claims, "name"), u.name)
+    u.photo = first(field(claims, "picture"), u.photo)
+    let linked: Vec<Identity> = []
+    for identity in u.identities {
+        if identity.provider_id != provider { linked.push(identity.clone()) }
+    }
+    linked.push(Identity { provider_id: provider.clone(), raw_id: sub.clone(), email: first(email, u.email),
+        display_name: .Some(u.name.clone()), photo_url: .Some(u.photo.clone()) })
+    u.identities = move linked
+    let profile_info = "{\"verified_email\":${u.verified}${attr("id", sub)}${attr("email", u.email)}${attr("name", u.name)}${attr("picture", u.photo)}}"
+    info.push(attr("rawUserInfo", profile_info))
+    info.push(attr("firstName", field(claims, "given_name")))
+    info.push(attr("lastName", field(claims, "family_name")))
+    let federated = if provider == "google.com" { "https://accounts.google.com/$sub" } else { sub.clone() }
+    info.push(attr("federatedId", federated))
+    s.users.insert(uid.clone(), move u)
+    sign_in(mut s, uid, provider, ",\"isNewUser\":$fresh$info")
+}

@@ -1,0 +1,296 @@
+namespace bloodport
+
+// Emulator credentials only. Never accept these unsigned tokens outside local tests.
+@derive(std.Json)
+struct Identity {
+    provider_id: str, raw_id: str, email: str = "",
+    display_name: Option<str> = .None, photo_url: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct User {
+    uid: str, email: str = "", password: str = "", verified: bool = false,
+    name: str = "", photo: str = "", phone: str = "", disabled: bool = false,
+    attrs: str = "", since: str = "0", factors: str = "[]",
+    identities: Vec<Identity> = [], created_ms: u64 = 0, last_login_ms: Option<u64> = .None,
+}
+
+struct AuthSession {
+    provider: str, factor: str = "", claims: str = "", time: i64 = 0,
+}
+
+struct AuthState {
+    sessions: Map<str, AuthSession> = Map.new<str, AuthSession>(),
+    pending: Map<str, str> = Map.new<str, str>(),
+    codes: Map<str, PhoneCode> = Map.new<str, PhoneCode>(),
+    actions: Map<str, str> = Map.new<str, str>(),
+}
+
+// Match the reference emulator's test-only password digest, not production hashing.
+fn auth_digest(password: str) -> str { std.enc.hex_32(std.crypto.sha256(password)) }
+
+fn auth_error(message: str) -> http.Response {
+    json(400, "{\"error\":{\"code\":400,\"message\":${std.json.encode(message)}}}")
+}
+
+fn attr(key: str, value: str) -> str {
+    if value == "" { "" } else { ",\"$key\":${std.json.encode(value)}" }
+}
+
+fn user_fields(u: User) -> str {
+    let fields = attr("localId", u.uid)
+    if u.created_ms != 0 { fields.push(attr("createdAt", "${u.created_ms}")) }
+    if u.last_login_ms is .Some(ms) { fields.push(attr("lastLoginAt", "$ms")) }
+    if u.email != "" { fields.push("${attr("email", u.email)},\"emailVerified\":${u.verified}") }
+    fields.push(attr("displayName", u.name))
+    fields.push(attr("photoUrl", u.photo))
+    fields.push(attr("phoneNumber", u.phone))
+    if u.factors != "[]" { fields.push(",\"mfaInfo\":${u.factors}") }
+    fields
+}
+
+fn profile(u: User) -> str {
+    let providers: Vec<str> = []
+    if u.password != "" {
+        providers.push("{\"providerId\":\"password\"${attr("rawId", u.email)}${attr("email", u.email)}}")
+    }
+    if u.phone != "" { providers.push("{\"providerId\":\"phone\"${attr("rawId", u.phone)}${attr("phoneNumber", u.phone)}}") }
+    for id in u.identities {
+        let name = id.display_name ?? u.name.clone()
+        let photo = id.photo_url ?? u.photo.clone()
+        providers.push("{\"providerId\":${std.json.encode(id.provider_id)}${attr("rawId", id.raw_id)}${attr("federatedId", id.raw_id)}${attr("email", id.email)}${attr("displayName", name)}${attr("photoUrl", photo)}}")
+    }
+    "{\"disabled\":${u.disabled}${user_fields(u)}${attr("customAttributes", u.attrs)}${attr("validSince", u.since)},\"providerUserInfo\":[${std.text.join(providers, ",")}]}"
+}
+
+fn claim_fields(input: str) -> str {
+    let obj = input.trim()
+    if obj.starts_with("{") && obj.ends_with("}") && obj[1..obj.len()-1].clone().trim() != "" {
+        if (try std.json.Cursor.new(obj).raw()) is .Ok(bytes) {
+            if bytes.len() == obj.len() { return "${obj[1..obj.len()-1]}," }
+        }
+    }
+    ""
+}
+
+fn issue(mut s: Server, uid: str, session: AuthSession, refresh: bool, extra: str) -> http.Response {
+    if !refresh {
+        let .Some(account) = s.users.remove(uid) else { return auth_error("USER_NOT_FOUND") }
+        if !account.disabled {
+            account.last_login_ms = .Some(s.now.to_u64() * 1000)
+            if account.created_ms == 0 { account.created_ms = s.now.to_u64() * 1000 }
+        }
+        s.users.insert(uid.clone(), move account)
+    }
+    let .Some(u) = s.users.get_view(uid) else { return auth_error("USER_NOT_FOUND") }
+    if u.disabled { return auth_error("USER_DISABLED") }
+    let id = std.json.encode(uid)
+    let fields = attr("name", u.name)
+    fields.push(attr("picture", u.photo))
+    fields.push(attr("phone_number", u.phone))
+    let ids: Vec<str> = []
+    if u.email != "" {
+        let email = std.json.encode(u.email)
+        fields.push(",\"email\":$email,\"email_verified\":${u.verified}")
+        ids.push("\"email\":[$email]")
+    }
+    for identity in u.identities { ids.push("${std.json.encode(identity.provider_id)}:[${std.json.encode(identity.raw_id)}]") }
+    if u.phone != "" { ids.push("\"phone\":[${std.json.encode(u.phone)}]") }
+    let second = if session.factor == "" { "" } else { ",\"sign_in_second_factor\":\"phone\"${attr("second_factor_identifier", session.factor)}" }
+    let firebase = "{\"sign_in_provider\":${std.json.encode(session.provider)},\"identities\":{${std.text.join(ids, ",")}}$second}"
+    let project = std.json.encode(s.project)
+    let issuer = std.json.encode("https://securetoken.google.com/${s.project}")
+    s.serial += 1
+    let payload = "{${claim_fields(u.attrs)}${claim_fields(session.claims)}\"aud\":$project,\"iss\":$issuer,\"sub\":$id,\"user_id\":$id,\"iat\":${s.now},\"auth_time\":${session.time},\"exp\":${s.now+3600},\"jti\":\"${s.serial}\",\"firebase\":$firebase$fields}"
+    let head = std.enc.base64_str("{\"alg\":\"none\",\"typ\":\"JWT\"}", .UrlNoPad)
+    let token = "$head.${std.enc.base64_str(payload, .UrlNoPad)}."
+    let rt = "firelite-refresh.${s.serial}"
+    s.tokens.insert(token.clone(), uid.clone())
+    s.tokens.insert(rt.clone(), uid.clone())
+    s.auth_state.sessions.insert(rt.clone(), session.clone())
+    if refresh {
+        return json(200, "{\"user_id\":$id,\"project_id\":$project,\"expires_in\":\"3600\",\"id_token\":\"$token\",\"access_token\":\"$token\",\"refresh_token\":\"$rt\",\"token_type\":\"Bearer\"}")
+    }
+    json(200, "{\"idToken\":\"$token\",\"refreshToken\":\"$rt\",\"expiresIn\":\"3600\"${user_fields(u)}$extra}")
+}
+
+fn sign_in(mut s: Server, uid: str, provider: str, extra: str) -> http.Response {
+    let session = AuthSession { provider: provider.clone(), time: s.now }
+    issue(mut s, uid, session, false, extra)
+}
+
+fn find_user(s: Server, key: str, value: str) -> str {
+    if value == "" { return "" }
+    for id in s.users.keys_view() {
+        if s.users.get_view(id) is .Some(u) {
+            if (key == "email" && u.email == value) || (key == "phoneNumber" && u.phone == value) { return id.clone() }
+            for identity in u.identities {
+                if key == identity.provider_id && value == identity.raw_id { return id.clone() }
+            }
+        }
+    }
+    ""
+}
+
+fn next_uid(mut s: Server) -> str {
+    s.serial += 1
+    while s.users.contains("firelite-${s.serial}") { s.serial += 1 }
+    "firelite-${s.serial}"
+}
+
+fn revoke(mut s: Server, uid: str) {
+    let keys: Vec<str> = []
+    for key in s.tokens.keys_view() { if (s.tokens.lookup(key) ?? "") == uid { keys.push(key.clone()) } }
+    for key in keys {
+        let _ = s.tokens.remove(key)
+        let _ = s.auth_state.sessions.remove(key)
+    }
+    keys.clear()
+    for key in s.auth_state.pending.keys_view() { if (s.auth_state.pending.lookup(key) ?? "") == uid { keys.push(key.clone()) } }
+    for key in keys { let _ = s.auth_state.pending.remove(key) }
+    keys.clear()
+    for key in s.auth_state.codes.keys_view() {
+        if s.auth_state.codes.get_view(key) is .Some(c) { if c.uid == uid { keys.push(key.clone()) } }
+    }
+    for key in keys { let _ = s.auth_state.codes.shift_remove(key) }
+}
+
+fn delete_user(mut s: Server, uid: str) -> http.Response {
+    let .Some(u) = s.users.remove(uid) else { return auth_error("USER_NOT_FOUND") }
+    revoke(mut s, uid)
+    let keys: Vec<str> = []
+    for key in s.auth_state.actions.keys_view() {
+        if s.auth_state.actions.get_view(key) is .Some(a) { if field(a, "email") == u.email { keys.push(key.clone()) } }
+    }
+    for key in keys { let _ = s.auth_state.actions.remove(key) }
+    json(200, "{}")
+}
+
+fn auth(mut s: Server, method: http.Method, path: str, data: [u8]) -> http.Response {
+    auth_request(mut s, method, path, "", data)
+}
+
+struct ProjectAccounts {
+    users: Map<str, User> = Map.new<str, User>(),
+    tokens: Map<str, str> = Map.new<str, str>(),
+    state: AuthState = AuthState {},
+}
+
+fn switch_accounts(mut s: Server, mut other: ProjectAccounts) {
+    std.mem.swap(mut s.users, mut other.users)
+    std.mem.swap(mut s.tokens, mut other.tokens)
+    std.mem.swap(mut s.auth_state, mut other.state)
+}
+
+fn auth_request(mut s: Server, method: http.Method, path: str, query: str, data: [u8]) -> http.Response {
+    let explicit = path.starts_with("/identitytoolkit.googleapis.com/v1/projects/") || path.starts_with("/emulator/v1/projects/")
+    if explicit || path == "/emulator/action" {
+        let project = if explicit { path.split("/")[4].clone() } else { first(param(query, "projectId"), s.project) }
+        if project == "" { return error(400) }
+        if project != s.project {
+            let other = s.projects.remove(project) ?? ProjectAccounts {}
+            switch_accounts(mut s, mut other)
+            let original = std.mem.replace(mut s.project, project.clone())
+            let response = account_request(mut s, method, path, query, data)
+            s.project = move original
+            switch_accounts(mut s, mut other)
+            s.projects.insert(project.clone(), move other)
+            return response
+        }
+    }
+    account_request(mut s, method, path, query, data)
+}
+
+fn account_request(mut s: Server, method: http.Method, path: str, query: str, data: [u8]) -> http.Response {
+    let base = "/identitytoolkit.googleapis.com/v1/accounts"
+    let admin = "/identitytoolkit.googleapis.com/v1/projects/${s.project}/accounts"
+    let em = "/emulator/v1/projects/${s.project}"
+    if method is .Get {
+        if path == "$em/accounts" || path == "$admin:batchGet" { return auth_list(s, query) }
+        if path.ends_with("/verificationCodes") { return phone_codes(s, path == "$em/verificationCodes") }
+        if path == "$em/oobCodes" { return email_codes(s) }
+        if path == "/emulator/action" { return visit_action(mut s, query) }
+        if path.starts_with("/emulator/auth/") { return auth_widget(s, path, query) }
+        if path.ends_with("/recaptchaParams") {
+            return json(200, "{\"kind\":\"identitytoolkit#GetRecaptchaParamResponse\",\"recaptchaSiteKey\":\"Fake-key__Do-not-send-this-to-Recaptcha_\"}")
+        }
+        if path.ends_with("/recaptchaConfig") {
+            return json(200, "{\"kind\":\"identitytoolkit#GetRecaptchaConfigResponse\",\"recaptchaKey\":\"Fake-key__Do-not-send-this-to-Recaptcha_\",\"recaptchaEnforcementState\":[{\"provider\":\"PHONE_PROVIDER\",\"enforcementState\":\"OFF\"},{\"provider\":\"EMAIL_PASSWORD_PROVIDER\",\"enforcementState\":\"OFF\"}]}")
+        }
+    }
+    if method is .Delete {
+        if path == "$em/accounts" {
+            s.users.clear()
+            s.tokens.clear()
+            s.auth_state = AuthState {}
+            return json(200, "{}")
+        }
+        if path.starts_with("$em/accounts/") { return delete_user(mut s, decode(path[em.len()+10..])) }
+    }
+    if !(method is .Post) { return error(405) }
+    if path == "/securetoken.googleapis.com/v1/token" {
+        let rt = param(text(data), "refresh_token")
+        if !rt.starts_with("firelite-refresh.") { return auth_error("INVALID_REFRESH_TOKEN") }
+        let .Some(uid) = s.tokens.lookup(rt) else { return auth_error("TOKEN_EXPIRED") }
+        let .Some(session) = s.auth_state.sessions.lookup(rt) else { return auth_error("TOKEN_EXPIRED") }
+        return issue(mut s, uid, session, true, "")
+    }
+    if (try std.json.Cursor.new(data).raw()).is_err() { return error(400) }
+    if path == admin || path == "$base:signUp" { return auth_create(mut s, data, path == admin) }
+    if path == "$admin:lookup" { return admin_lookup(s, data) }
+    if path == "$admin:update" { return auth_update(mut s, field(data, "localId"), data, true) }
+    if path == "$admin:delete" { return delete_user(mut s, field(data, "localId")) }
+    if path == "$admin:batchDelete" { return batch_delete(mut s, data) }
+    let email = std.text.lower(field(data, "email").trim())
+    if path == "$base:signInWithPassword" {
+        let uid = find_user(s, "email", email)
+        let .Some(u) = s.users.get_view(uid) else { return auth_error("EMAIL_NOT_FOUND") }
+        if u.password == "" || u.password != auth_digest(field(data, "password")) { return auth_error("INVALID_PASSWORD") }
+        if u.disabled { return auth_error("USER_DISABLED") }
+        if u.factors != "[]" {
+            s.serial += 1
+            let pending = "firelite-pending-${s.serial}"
+            s.auth_state.pending.insert(pending.clone(), uid.clone())
+            return json(200, "{\"mfaPendingCredential\":\"$pending\",\"mfaInfo\":${u.factors}}")
+        }
+        return sign_in(mut s, uid, "password", "")
+    }
+    if path == "$base:signInWithCustomToken" {
+        let payload = jwt_body(field(data, "token"))
+        let uid = field(payload, "uid")
+        if uid == "" { return auth_error("INVALID_CUSTOM_TOKEN") }
+        if !s.users.contains(uid) { s.users.insert(uid.clone(), User { uid: uid.clone(), email: "$uid@custom-token.local" }) }
+        let session = AuthSession { provider: "custom", claims: raw(payload, "claims", ""), time: s.now }
+        return issue(mut s, uid, session, false, "")
+    }
+    let token = field(data, "idToken")
+    if token.starts_with("firelite-refresh.") { return auth_error("INVALID_ID_TOKEN") }
+    let uid = s.tokens.lookup(token) ?? ""
+    if token != "" && uid == "" { return auth_error("TOKEN_EXPIRED") }
+    if uid != "" {
+        let .Some(u) = s.users.get_view(uid) else { return auth_error("USER_NOT_FOUND") }
+        if u.disabled { return auth_error("USER_DISABLED") }
+        if path == "$base:update" && raw(data, "phoneVerificationInfo", "") != "" {
+            return phone_request(mut s, "$base:signInWithPhoneNumber", uid, raw(data, "phoneVerificationInfo", "{}"))
+        }
+    }
+    if path == "$base:lookup" {
+        if token == "" && raw(data, "localId", "") != "" { return admin_lookup(s, data) }
+        let .Some(u) = s.users.get_view(uid) else { return auth_error("USER_NOT_FOUND") }
+        return json(200, "{\"users\":[${profile(u)}]}")
+    }
+    if path == "$base:delete" { return delete_user(mut s, first(uid, field(data, "localId"))) }
+    if path == "$base:sendOobCode" || path == "$admin:sendOobCode" {
+        if path == "$base:sendOobCode" && field(data, "requestType") == "VERIFY_EMAIL" && uid == "" { return auth_error("INVALID_ID_TOKEN") }
+        return email_send(mut s, uid, data)
+    }
+    if path == "$base:update" && field(data, "oobCode") == "" { return auth_update(mut s, uid, data, false) }
+    if path == "$base:update" || path == "$base:signInWithEmailLink" || path == "$base:resetPassword" {
+        return email_action(mut s, field(data, "oobCode"), path, data)
+    }
+    if path == "$base:signInWithIdp" { return idp_sign_in(mut s, uid, data) }
+    if path == "$base:sendVerificationCode" || path == "$base:signInWithPhoneNumber" || path.starts_with("/identitytoolkit.googleapis.com/v2/accounts/mfa") {
+        return phone_request(mut s, path, uid, data)
+    }
+    error(404)
+}

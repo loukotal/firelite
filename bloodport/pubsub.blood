@@ -1,0 +1,149 @@
+namespace bloodport
+
+struct Queue {
+    topic: str,
+    pending: Vec<str> = [],
+    outstanding: Set<str> = Set.new<str>(),
+}
+
+fn topic_subscriptions(s: Server, topic: str) -> Vec<str> {
+    let targets: Vec<str> = []
+    for key in s.queues.keys_view() {
+        if s.queues.get_view(key) is .Some(q) { if q.topic == topic { targets.push(key.clone()) } }
+    }
+    targets
+}
+
+fn publish(mut s: Server, topic: str, data: [u8]) -> http.Response fails { std.json.Bad } {
+    let messages = std.json.Cursor.new(data).field("messages")?
+    let published = std.time.format_rfc3339(std.time.Timestamp { ns: s.now * 1_000_000_000 })
+    let batch: Vec<str> = []
+    let ids: Vec<str> = []
+    while true {
+        let .Some(msg) = messages.next_elem()? else { break }
+        let payload = std.json.encode(msg.str_or("data", "")?)
+        let attrs = raw(msg.raw()?, "attributes", "{}")
+        let _ = std.json.decode<Map<str, str>>(attrs)?
+        let ordering = std.json.encode(msg.str_or("orderingKey", "")?)
+        s.serial += 1
+        ids.push("${s.serial}")
+        batch.push("{\"publishTime\":\"$published\",\"data\":$payload,\"attributes\":$attrs,\"orderingKey\":$ordering,\"messageId\":\"${s.serial}\"}")
+    }
+    for msg in batch { queue_event(mut s, "pubsub", topic, msg) }
+    for key in topic_subscriptions(s, topic) {
+        let .Some(q) = s.queues.remove(key) else { continue }
+        for msg in batch { q.pending.push(msg.clone()) }
+        s.queues.insert(key.clone(), move q)
+    }
+    json(200, "{\"messageIds\":${std.json.encode(ids)}}")
+}
+
+fn delivery(mut s: Server, name: str, action: str, data: [u8]) -> http.Response fails { std.json.Bad } {
+    let args = std.json.Cursor.new(data)
+    if action == "acknowledge" {
+        let ids = args.field("ackIds")?.decode<Vec<str>>()?
+        let .Some(q) = s.queues.remove(name) else { return error(404) }
+        for id in ids { let _ = q.outstanding.remove(id) }
+        s.queues.insert(name.clone(), move q)
+        return json(200, "{}")
+    }
+    if action != "pull" { return error(404) }
+    let limit = args.u64_or("maxMessages", 1)?
+    let .Some(q) = s.queues.remove(name) else { return error(404) }
+    let items: Vec<str> = []
+    let count = std.num.min(std.num.max(limit, 1), q.pending.len())
+    for i in 0..count {
+        s.serial += 1
+        let id = "ack-${s.serial}"
+        items.push("{\"ackId\":\"$id\",\"message\":${q.pending[i]}}")
+        let _ = q.outstanding.insert(move id)
+    }
+    q.pending = q.pending.slice(count, q.pending.len())
+    s.queues.insert(name.clone(), move q)
+    json(200, "{\"receivedMessages\":[${std.text.join(items, ",")}]} ")
+}
+
+fn pubsub(mut s: Server, method: http.Method, path: str, data: [u8]) -> http.Response {
+    if path.starts_with("/google.pubsub.v1.") && method is .Post {
+        return pubsub_rpc(mut s, path, data)
+    }
+    pubsub_rest(mut s, method, path, data)
+}
+
+fn pubsub_list(s: Server, prefix: str) -> str {
+    let keys: Vec<str> = []
+    for key in s.resources.keys_view() {
+        if key.starts_with("$prefix/") { keys.push(key.clone()) }
+    }
+    keys.sort()
+    let results: Vec<str> = []
+    for key in keys { results.push(s.resources.lookup(key) ?? "{}") }
+    "[${std.text.join(results, ",")}]"
+}
+
+fn pubsub_rest(mut s: Server, method: http.Method, path: str, data: [u8]) -> http.Response {
+    let parts = path.split(":")
+    let p = parts[0].split("/")
+    if path.starts_with("/emulator/v1/projects/") && p.len() == 6 && p[5] == "pubsub" {
+        if method is .Get {
+            let topics = pubsub_list(s, "projects/${p[4]}/topics")
+            let subs = pubsub_list(s, "projects/${p[4]}/subscriptions")
+            return json(200, "{\"topics\":$topics,\"subscriptions\":$subs}")
+        }
+        if !(method is .Delete) { return error(405) }
+        let keys: Vec<str> = []
+        for key in s.resources.keys_view() {
+            if key.starts_with("projects/${p[4]}/") { keys.push(key.clone()) }
+        }
+        for key in keys {
+            let _ = s.resources.remove(key)
+            let _ = s.queues.remove(key)
+        }
+        return json(200, "{}")
+    }
+    if !path.starts_with("/v1/projects/") || p.len() < 5 || p.len() > 6 { return error(404) }
+    let kind = p[4]
+    if kind != "topics" && kind != "subscriptions" { return error(404) }
+    let name = parts[0][4..].clone()
+    if p.len() == 5 && method is .Get {
+        return json(200, "{\"$kind\":${pubsub_list(s, name)}}")
+    }
+    if p.len() != 6 || !valid_pubsub_name(name, kind) { return error(404) }
+    if parts.len() > 1 && !(method is .Post) { return error(405) }
+    if method is .Put {
+        if (try std.json.Cursor.new(data).raw()).is_err() { return error(400) }
+        let label = raw(data, "labels", "{}")
+        if (try std.json.decode<Map<str, str>>(label)).is_err() { return error(400) }
+        let record = "{\"name\":${std.json.encode(name)},\"labels\":$label"
+        if kind == "subscriptions" {
+            let topic = field(data, "topic")
+            if !topic.starts_with("projects/") { topic = "projects/${p[3]}/topics/$topic" }
+            if !topic.starts_with("projects/${p[3]}/topics/") || !s.resources.contains(topic) { return error(404) }
+            let .Ok(deadline) = try std.json.Cursor.new(data).u64_or("ackDeadlineSeconds", 10) else { return error(400) }
+            record.push(",\"topic\":${std.json.encode(topic)},\"ackDeadlineSeconds\":$deadline")
+            s.queues.insert(name.clone(), Queue { topic })
+        }
+        record.push("}")
+        s.resources.insert(name.clone(), record.clone())
+        return json(200, move record)
+    }
+    let .Some(record) = s.resources.lookup(name) else { return error(404) }
+    if method is .Get { return json(200, move record) }
+    if method is .Delete {
+        if kind == "topics" {
+            for sub in topic_subscriptions(s, name) {
+                let _ = s.resources.remove(sub)
+                let _ = s.queues.remove(sub)
+            }
+        }
+        let _ = s.resources.remove(name)
+        let _ = s.queues.remove(name)
+        return json(200, "{}")
+    }
+    if !(method is .Post) || parts.len() != 2 { return error(405) }
+    try {
+        if kind == "topics" && parts[1] == "publish" { publish(mut s, name, data)? }
+        else if kind == "subscriptions" { delivery(mut s, name, parts[1], data)? }
+        else { error(404) }
+    } catch { std.json.Bad { .. } => error(400) }
+}

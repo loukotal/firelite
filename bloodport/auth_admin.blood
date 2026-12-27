@@ -1,0 +1,115 @@
+namespace bloodport
+
+fn auth_list(s: Server, query: str) -> http.Response {
+    let count: Option<u64> = try std.num.parse_u64(param(query, "maxResults"))
+    let start: Option<u64> = try std.num.parse_u64(param(query, "nextPageToken"))
+    let skip = start ?? 0
+    let limit = count ?? s.users.len()
+    let users: Vec<str> = []
+    let pos = 0u64
+    let page = ""
+    for key in s.users.keys_view() {
+        if pos >= skip {
+            if users.len() >= limit { page = attr("nextPageToken", "$pos"); break }
+            if s.users.get_view(key) is .Some(u) { users.push(profile(u)) }
+        }
+        pos += 1
+    }
+    json(200, "{\"users\":[${std.text.join(users, ",")}]$page}")
+}
+
+fn admin_lookup(s: Server, data: [u8]) -> http.Response {
+    let users: Vec<str> = []
+    let keys: Vec<str> = ["localId", "email", "phoneNumber"]
+    let seen = Set.new<str>()
+    for key in keys {
+        let .Ok(values) = try std.json.decode<Vec<str>>(raw(data, key, "[]")) else { return error(400) }
+        for value in values {
+            let uid = if key == "localId" { value.clone() } else { find_user(s, key, std.text.lower(value)) }
+            if seen.insert(uid.clone()) {
+                if s.users.get_view(uid) is .Some(u) { users.push(profile(u)) }
+            }
+        }
+    }
+    json(200, "{\"users\":[${std.text.join(users, ",")}]}")
+}
+
+fn batch_delete(mut s: Server, data: [u8]) -> http.Response {
+    let .Ok(ids) = try std.json.decode<Vec<str>>(raw(data, "localIds", "")) else { return error(400) }
+    if raw(data, "force", "") != "true" { return auth_error("MISSING_FORCE") }
+    let errors: Vec<str> = []
+    let index = 0u64
+    for id in ids {
+        if delete_user(mut s, id).status != 200 {
+            errors.push("{\"index\":$index,\"message\":\"USER_NOT_FOUND\"${attr("localId", id)}}")
+        }
+        index += 1
+    }
+    json(200, "{\"errors\":[${std.text.join(errors, ",")}]}")
+}
+
+fn auth_create(mut s: Server, data: [u8], admin: bool) -> http.Response {
+    let uid = if admin { field(data, "localId") } else { "" }
+    if uid == "" { uid = next_uid(mut s) }
+    if s.users.contains(uid) { return auth_error("UID_EXISTS") }
+    if !admin && field(data, "email") != "" && field(data, "password") == "" { return auth_error("MISSING_PASSWORD") }
+    let account = User { uid, since: "${s.now}", created_ms: s.now.to_u64() * 1000 }
+    save_account(mut s, move account, data, admin, true)
+}
+
+fn auth_update(mut s: Server, uid: str, data: [u8], admin: bool) -> http.Response {
+    let .Some(u) = s.users.lookup(uid) else { return auth_error("USER_NOT_FOUND") }
+    save_account(mut s, move u, data, admin, false)
+}
+
+fn save_account(mut s: Server, move u: User, data: [u8], admin: bool, create: bool) -> http.Response {
+    let uid = u.uid.clone()
+    let email = std.text.lower(field(data, "email").trim())
+    let password = field(data, "password")
+    if email != "" && email != u.email {
+        if !email.contains("@") { return auth_error("INVALID_EMAIL") }
+        if find_user(s, "email", email) != "" { return auth_error("EMAIL_EXISTS") }
+        u.email = email.clone()
+        u.verified = false
+    }
+    if password != "" {
+        if password.len() < 6 { return auth_error("WEAK_PASSWORD") }
+        if u.email == "" { return auth_error("MISSING_EMAIL") }
+        u.password = auth_digest(password)
+        u.since = "${s.now}"
+    }
+    if raw(data, "displayName", "") != "" { u.name = field(data, "displayName") }
+    if raw(data, "photoUrl", "") != "" { u.photo = field(data, "photoUrl") }
+    let deletes = raw(data, "deleteAttribute", "[]")
+    if deletes.contains("\"DISPLAY_NAME\"") { u.name = "" }
+    if deletes.contains("\"PHOTO_URL\"") { u.photo = "" }
+    if admin {
+        let phone = field(data, "phoneNumber")
+        if phone != "" && phone != u.phone {
+            if find_user(s, "phoneNumber", phone) != "" { return auth_error("PHONE_NUMBER_EXISTS") }
+            if !valid_phone(phone) { return auth_error("INVALID_PHONE_NUMBER") }
+            u.phone = phone.clone()
+        }
+        if raw(data, "deleteProvider", "").contains("\"phone\"") { u.phone = "" }
+        u.disabled = raw(data, "disableUser", raw(data, "disabled", "${u.disabled}")) == "true"
+        u.verified = raw(data, "emailVerified", "${u.verified}") == "true"
+        if raw(data, "customAttributes", "") != "" {
+            u.attrs = field(data, "customAttributes")
+            if u.attrs != "" && u.attrs != "{}" && claim_fields(u.attrs) == "" { return auth_error("INVALID_CLAIMS") }
+        }
+        if raw(data, "mfa", "") != "" || raw(data, "mfaInfo", "") != "" {
+            let factors = raw(data, "mfaInfo", raw(raw(data, "mfa", "{}"), "enrollments", "[]"))
+            let .Ok(normalized) = try normalize_factors(mut s, factors) else { return auth_error("INVALID_MFA_INFO") }
+            u.factors = normalized.clone()
+        }
+        if raw(data, "validSince", "") != "" {
+            u.since = first(field(data, "validSince"), raw(data, "validSince", "0"))
+        }
+    }
+    if !create && (password != "" || (admin && raw(data, "validSince", "") != "")) { revoke(mut s, uid) }
+    let provider = if u.email == "" { "anonymous" } else { "password" }
+    let result = profile(u)
+    s.users.insert(uid.clone(), move u)
+    if admin { return json(200, move result) }
+    sign_in(mut s, uid, provider, "")
+}

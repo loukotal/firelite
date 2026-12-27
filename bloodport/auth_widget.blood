@@ -1,0 +1,289 @@
+namespace bloodport
+
+fn auth_escape(input: str) -> str {
+    input.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+fn auth_widget(s: Server, path: str, query: str) -> http.Response {
+    let html = IDP_IFRAME_HTML.clone()
+    if path == "/emulator/auth/handler" {
+        let provider = param(query, "providerId")
+        if provider == "" || param(query, "apiKey") == "" { return error(400) }
+        let accounts = "<ul class=\"accounts\">"
+        for key in s.users.keys_view() {
+            if s.users.get_view(key) is .Some(u) {
+                for identity in u.identities {
+                    if identity.provider_id != provider { continue }
+                    let claims = "{\"email_verified\":true${attr("sub", identity.raw_id)}${attr("email", u.email)}${attr("name", u.name)}${attr("picture", u.photo)}}"
+                    accounts.push("<li><button type=\"button\" class=\"account js-reuse-account\" data-id-token=\"${auth_escape(claims)}\">${auth_escape(u.name)} ${auth_escape(u.email)}</button></li>")
+                }
+            }
+        }
+        accounts.push("</ul>")
+        html = IDP_WIDGET_HTML.replace("{{PROVIDER_ID}}", auth_escape(provider)).replace("{{ACCOUNTS}}", accounts)
+    } else if path != "/emulator/auth/iframe" { return error(404) }
+    http.Response { status: 200, content_type: "text/html; charset=utf-8", headers: "", body: .Text(move html) }
+}
+
+// Same popup and helper iframe protocol as the Firelite reference server.
+const IDP_WIDGET_HTML: str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in with {{PROVIDER_ID}} · Firelite Auth emulator</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f7f9; --card: #fff; --text: #1d2025; --muted: #646b75; --line: #dde1e6; --accent: #1a73e8; --hover: #eef3fd; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #15171a; --card: #1e2125; --text: #e8eaed; --muted: #9aa0a6; --line: #34383d; --accent: #8ab4f8; --hover: #263042; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; display: flex; justify-content: center; padding: 32px 16px; }
+  main { width: 100%; max-width: 440px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 24px; align-self: flex-start; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .subtitle { color: var(--muted); margin: 0 0 16px; }
+  .accounts { list-style: none; margin: 0 0 12px; padding: 0; border-top: 1px solid var(--line); }
+  .accounts li { border-bottom: 1px solid var(--line); }
+  .account { display: flex; gap: 12px; align-items: center; width: 100%; padding: 10px 8px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+  .account:hover, .account:focus-visible { background: var(--hover); outline: none; }
+  .avatar { flex: none; width: 36px; height: 36px; border-radius: 50%; object-fit: cover; display: inline-flex; align-items: center; justify-content: center; background: var(--accent); color: var(--card); font-weight: 600; }
+  .account-text { display: flex; flex-direction: column; min-width: 0; }
+  .account-name, .account-email { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .account-email { color: var(--muted); font-size: 13px; }
+  .empty { color: var(--muted); }
+  button.primary, button.secondary { font: inherit; border-radius: 6px; padding: 8px 14px; cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--card); border: 1px solid var(--accent); font-weight: 600; }
+  button.secondary { background: none; color: var(--accent); border: 1px solid var(--line); }
+  form { display: none; flex-direction: column; gap: 12px; }
+  form.open { display: flex; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+  input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+  input[aria-invalid="true"] { border-color: #d93025; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
+  .actions > div { display: flex; gap: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sign in with {{PROVIDER_ID}}</h1>
+  <p class="subtitle">Firelite Auth emulator: fake accounts only, no real {{PROVIDER_ID}} sign-in happens here.</p>
+  <section class="js-accounts">
+    {{ACCOUNTS}}
+    <button type="button" class="secondary js-new-account">+ Add new account</button>
+  </section>
+  <form class="js-form" novalidate>
+    <label>Email
+      <input type="email" name="email" autocomplete="off" required>
+    </label>
+    <label>Display name (optional)
+      <input type="text" name="displayName" autocomplete="off">
+    </label>
+    <label>Profile photo URL (optional)
+      <input type="url" name="photoUrl" autocomplete="off">
+    </label>
+    <div class="actions">
+      <button type="button" class="secondary js-autogen">Auto-generate</button>
+      <div>
+        <button type="button" class="secondary js-back">Back</button>
+        <button type="submit" class="primary">Sign in</button>
+      </div>
+    </div>
+  </form>
+</main>
+<script>
+  function fail(message) {
+    document.body.textContent = 'Firelite Auth emulator error: ' + message;
+    document.body.style.cssText = 'color:#d93025;white-space:pre-wrap;padding:16px;font-family:monospace';
+    throw new Error(message);
+  }
+
+  var query = new URLSearchParams(location.search);
+  if (query.get('error')) fail(query.get('error'));
+  var apiKey = query.get('apiKey');
+  var appName = query.get('appName');
+  var tenantId = query.get('tid');
+  var authType = query.get('authType');
+  var providerId = query.get('providerId');
+  var redirectUrl = query.get('redirectUrl');
+  var eventId = query.get('eventId');
+  var storageKey = apiKey + ':' + appName;
+  if (!appName) fail('Missing the appName query parameter. Firelite supports the web SDK popup and redirect flows only.');
+
+  function saveAuthEvent(authEvent) {
+    if (/popup/i.test(authType)) {
+      sendAuthEventViaIframeRelay(authEvent);
+    } else if (redirectUrl) {
+      sessionStorage['firebase:redirectEvent:' + storageKey] = JSON.stringify(authEvent);
+      window.location = redirectUrl;
+    } else {
+      fail('Missing redirectUrl. Use signInWithCredential for this platform instead.');
+    }
+  }
+
+  function sendAuthEventViaIframeRelay(authEvent) {
+    var sent = false;
+    if (window.opener) {
+      for (var i = 0; i < window.opener.frames.length; i++) {
+        try {
+          var frame = window.opener.frames[i];
+          var frameQuery = new URLSearchParams(frame.location.search);
+          if (frameQuery.get('apiKey') === apiKey && frameQuery.get('appName') === appName) {
+            frame.postMessage({
+              data: { authEvent: authEvent, storageKey: storageKey },
+              eventId: Math.floor(Math.random() * Math.pow(10, 20)).toString(),
+              eventType: 'sendAuthEvent'
+            }, '*');
+            sent = true;
+          }
+        } catch (_) {
+          // Frames from other origins throw; skip them.
+        }
+      }
+    }
+    if (!sent) fail('Could not find the Auth emulator helper iframe in the opener window.');
+  }
+
+  function finishWithUser(urlEncodedIdToken) {
+    var url = window.location.href.split('?')[0] +
+      '?providerId=' + encodeURIComponent(providerId) +
+      '&id_token=' + urlEncodedIdToken;
+    saveAuthEvent({
+      type: authType,
+      eventId: eventId,
+      urlResponse: url,
+      sessionId: 'ValueNotUsedByAuthEmulator',
+      postBody: '',
+      tenantId: tenantId,
+      error: null
+    });
+  }
+
+  document.querySelectorAll('.js-reuse-account').forEach(function (button) {
+    button.addEventListener('click', function () {
+      finishWithUser(encodeURIComponent(button.dataset.idToken));
+    });
+  });
+
+  var form = document.querySelector('.js-form');
+  var accounts = document.querySelector('.js-accounts');
+  function toggleForm(open) {
+    form.classList.toggle('open', open);
+    accounts.hidden = open;
+    if (open) form.elements.email.focus();
+  }
+  document.querySelector('.js-new-account').addEventListener('click', function () { toggleForm(true); });
+  document.querySelector('.js-back').addEventListener('click', function () { toggleForm(false); });
+
+  function randomDigits(length) {
+    var digits = '';
+    for (var i = 0; i < length; i++) digits += Math.floor(Math.random() * 10).toString();
+    return digits;
+  }
+
+  var adjectives = ['amber', 'brisk', 'calm', 'dusky', 'eager', 'fuzzy', 'gentle', 'hazel', 'jolly', 'lucky'];
+  var animals = ['otter', 'falcon', 'lynx', 'heron', 'badger', 'gecko', 'panda', 'koala', 'raven', 'tapir'];
+  document.querySelector('.js-autogen').addEventListener('click', function () {
+    var adjective = adjectives[Math.floor(Math.random() * adjectives.length)];
+    var animal = animals[Math.floor(Math.random() * animals.length)];
+    form.elements.displayName.value = adjective[0].toUpperCase() + adjective.slice(1) + ' ' + animal[0].toUpperCase() + animal.slice(1);
+    form.elements.email.value = adjective + '.' + animal + '.' + randomDigits(3) + '@example.com';
+    form.elements.email.removeAttribute('aria-invalid');
+  });
+
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var email = form.elements.email.value.trim();
+    if (!/^[^@\s]+@[^@\s]+$/.test(email)) {
+      form.elements.email.setAttribute('aria-invalid', 'true');
+      form.elements.email.focus();
+      return;
+    }
+    var claims = {
+      sub: randomDigits(21),
+      iss: '',
+      aud: '',
+      exp: 0,
+      iat: 0,
+      email: email,
+      email_verified: true
+    };
+    if (form.elements.displayName.value.trim()) claims.name = form.elements.displayName.value.trim();
+    if (form.elements.photoUrl.value.trim()) claims.picture = form.elements.photoUrl.value.trim();
+    finishWithUser(encodeURIComponent(JSON.stringify(claims)));
+  });
+</script>
+</body>
+</html>
+"#
+
+const IDP_IFRAME_HTML: str = r#"<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Firelite Auth emulator helper iframe</title>
+<script>
+  var query = new URLSearchParams(location.search);
+  var apiKey = query.get('apiKey');
+  var appName = query.get('appName');
+  if (!apiKey || !appName) {
+    console.error('Firelite Auth emulator: missing apiKey or appName for the helper iframe.');
+  }
+  var storageKey = apiKey + ':' + appName;
+  var redirectEventKey = 'firebase:redirectEvent:' + storageKey;
+  var parentContainer = null;
+
+  window.addEventListener('message', function (event) {
+    if (typeof event.data !== 'object' || !event.data || event.data.eventType !== 'sendAuthEvent') {
+      return;
+    }
+    if (event.data.data.storageKey !== storageKey) {
+      return console.error('Firelite Auth emulator: auth event storage key mismatch.');
+    }
+    var authEvent = event.data.data.authEvent;
+    if (parentContainer) {
+      sendAuthEvent(authEvent);
+    } else {
+      // initFrameMessaging() picks this up once gapi has loaded.
+      sessionStorage[redirectEventKey] = JSON.stringify(authEvent);
+    }
+  });
+
+  function initFrameMessaging() {
+    parentContainer = gapi.iframes.getContext().getParentIframe();
+    parentContainer.register('webStorageSupport', function () {
+      // The SDK waits for this reply before continuing the popup flow.
+      return { status: 'ACK', webStorageSupport: true };
+    }, gapi.iframes.CROSS_ORIGIN_IFRAMES_FILTER);
+
+    var authEvent = null;
+    var storedEvent = sessionStorage[redirectEventKey];
+    if (storedEvent) {
+      try {
+        authEvent = JSON.parse(storedEvent);
+      } catch (_) {
+        console.error('Firelite Auth emulator: invalid stored auth event.');
+      }
+    }
+    sendAuthEvent(authEvent);
+    delete sessionStorage[redirectEventKey];
+  }
+
+  function sendAuthEvent(authEvent) {
+    parentContainer.send('authEvent', {
+      type: 'authEvent',
+      authEvent: authEvent || { type: 'unknown', error: { code: 'auth/no-auth-event' } }
+    }, function (responses) {
+      if (!responses || !responses.length || responses[responses.length - 1].status !== 'ACK') {
+        console.error('Firelite Auth emulator: sending the auth event failed.');
+      }
+    }, gapi.iframes.CROSS_ORIGIN_IFRAMES_FILTER);
+  }
+
+  window.gapi_onload = function () {
+    gapi.load('gapi.iframes', {
+      callback: initFrameMessaging,
+      timeout: 10000,
+      ontimeout: function () {
+        console.error('Firelite Auth emulator: timed out loading gapi.iframes. Check your internet connection.');
+      }
+    });
+  };
+</script>
+<script src="https://apis.google.com/js/api.js"></script>
+"#
